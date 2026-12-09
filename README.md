@@ -72,7 +72,11 @@ In Elevation the ceiling stays where it is and the boxing is drawn as a hatched
 wedge below it, with the lowest clear height called out. Anything taller than the
 clear height above it — a 2100mm tall unit under 1400mm of clearance — is outlined
 in red and labelled with the overshoot. Both heights can be set by clicking them in
-Elevation as well as in the sidebar. The schedule reports the area under boxing, the
+Elevation as well as in the sidebar, and a chain under the elevation gives its
+**position along that wall** — the gap to one end, the run, the gap to the other.
+Click either gap and type it to slide the slope along the wall; the size and the
+heights stay as they are. The two far walls are mirrored, so each reads from its own
+left-hand end. The schedule reports the area under boxing, the
 lowest clear height, and how much floor keeps full headroom.
 
 **Flooring** — lay a plank floor and find out how much to buy. Type the plank size

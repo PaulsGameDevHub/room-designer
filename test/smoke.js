@@ -1126,6 +1126,111 @@ check('a slope running along a wall offers two editable heights in elevation', (
     : fail(`t values ${ts.map(t => t.toFixed(2)).join(', ')} are not at the two ends`);
 });
 
+// Set a slope ramping along the top wall and read its elevation dimensions.
+function slopeOnTopWall(){
+  emptyRoom();
+  api.addSlope();
+  const z = api.slopes[0];
+  z.cx = 2000; z.cy = 400; z.width = 3000; z.depth = 800;
+  z.axis = 'x'; z.hLo = 1200; z.hHi = 2400;
+  document.getElementById('elev-wall').value = 'top';
+  api.selectedItem = z;
+  return z;
+}
+function elevTags(type){
+  api.setView('elev');
+  api.draw();
+  const out = api.dimHitAreas.filter(h => h.tag && h.tag.type === type);
+  api.setView('plan');
+  return out;
+}
+function typeElevDim(tag, value){
+  api.setView('elev');
+  api.openDim(tag, 100, 100);
+  document.getElementById('dim-inp').value = String(value);
+  api.confirmDim();
+  const msg = document.getElementById('status-msg').textContent;  // before the view change writes its own
+  api.setView('plan');
+  return msg;
+}
+
+check('elevation says where along the wall a slope sits', () => {
+  // The heights say how low it is; without these there was no way to see, or set,
+  // where it was along the wall.
+  const z = slopeOnTopWall();
+  const tags = elevTags('slope-pos');
+  if(tags.length !== 2) return fail(`${tags.length} position dimensions, expected a gap at each end`);
+  const sides = tags.map(t => t.tag.side).sort().join(',');
+  const lo = tags.find(t => t.tag.side === 'lo').tag;
+  // The slope spans 500..3500 of an 8220 wall, so 500 one side and 4720 the other.
+  return sides === 'hi,lo' && Math.abs(lo.aLo - 500) < 1 && Math.abs(lo.len - api.roomW) < 1
+    ? `a gap at each end — ${Math.round(lo.aLo)}mm to the slope, ${Math.round(lo.len - lo.aHi)}mm beyond it`
+    : fail(`sides=${sides} aLo=${lo.aLo} len=${lo.len}`);
+});
+
+check('typing a position in elevation slides the slope along the wall', () => {
+  const z = slopeOnTopWall();
+  const before = {cx:z.cx, cy:z.cy, w:z.width, lo:z.hLo, hi:z.hHi};
+  const tag = elevTags('slope-pos').find(t => t.tag.side === 'lo').tag;
+  typeElevDim(tag, 1500);
+  const after = elevTags('slope-pos').find(t => t.tag.side === 'lo').tag;
+  return Math.abs(after.aLo - 1500) < 1 && z.width === before.w
+    && z.hLo === before.lo && z.hHi === before.hi && Math.abs(z.cy - before.cy) < 1
+    ? `moved from 500mm to ${Math.round(after.aLo)}mm along the wall, same size and heights`
+    : fail(`aLo=${after.aLo} width=${z.width} cy=${z.cy} heights ${z.hLo}/${z.hHi}`);
+});
+
+check('typing the far gap moves it from the other end', () => {
+  const z = slopeOnTopWall();
+  const tag = elevTags('slope-pos').find(t => t.tag.side === 'hi').tag;
+  typeElevDim(tag, 1000);
+  const after = elevTags('slope-pos').find(t => t.tag.side === 'hi').tag;
+  const gapHi = after.len - after.aHi;
+  return Math.abs(gapHi - 1000) < 1
+    ? `the far gap became ${Math.round(gapHi)}mm, so the slope ends 1m from that corner`
+    : fail(`far gap is ${Math.round(gapHi)}mm`);
+});
+
+check('a position typed too large stops at the end of the wall', () => {
+  const z = slopeOnTopWall();
+  const tag = elevTags('slope-pos').find(t => t.tag.side === 'lo').tag;
+  const msg = typeElevDim(tag, 99999);
+  const after = elevTags('slope-pos').find(t => t.tag.side === 'lo').tag;
+  const run = after.aHi - after.aLo;
+  return Math.abs(after.aHi - after.len) < 1 && Math.abs(run - 3000) < 1 && /Stopped at the nearest/.test(msg)
+    ? `pushed up against the far corner, still ${Math.round(run)}mm long`
+    : fail(`aLo=${after.aLo} aHi=${after.aHi} len=${after.len} msg="${msg}"`);
+});
+
+check('the far wall is mirrored, and the position still reads from its own end', () => {
+  // The bottom wall is drawn mirrored, because you are stood inside looking at it.
+  // The move is made along the wall's own direction so that needs no special case.
+  emptyRoom();
+  api.addSlope();
+  const z = api.slopes[0];
+  z.cx = 2000; z.cy = api.roomH - 400; z.width = 3000; z.depth = 800;
+  z.axis = 'x'; z.hLo = 1200; z.hHi = 2400;
+  document.getElementById('elev-wall').value = 'bottom';
+  api.selectedItem = z;
+  const tag = elevTags('slope-pos').find(t => t.tag && t.tag.side === 'lo');
+  if(!tag) return fail('no position dimension on the mirrored wall');
+  typeElevDim(tag.tag, 2000);
+  const after = elevTags('slope-pos').find(t => t.tag.side === 'lo').tag;
+  return Math.abs(after.aLo - 2000) < 1
+    ? `typed 2000 from that wall's left-hand end and got ${Math.round(after.aLo)}mm`
+    : fail(`aLo came out at ${after.aLo}`);
+});
+
+check('typing a position locks the slope, as any typed figure does', () => {
+  const z = slopeOnTopWall();
+  if(z.locked) return fail('a fresh slope is already locked');
+  const tag = elevTags('slope-pos').find(t => t.tag.side === 'lo').tag;
+  typeElevDim(tag, 1200);
+  return z.locked && !z.pin && !api.canPin(z) && api.canLock(z)
+    ? 'locked without a pin, which is what a slope gets'
+    : fail(`locked=${z.locked} pin=${JSON.stringify(z.pin)}`);
+});
+
 check('a slope running into a wall offers just one height there', () => {
   emptyRoom();
   api.addSlope();
