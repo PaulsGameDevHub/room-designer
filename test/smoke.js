@@ -67,7 +67,7 @@ function mkEl(tag, id){
                 toggle(c,v){ v===undefined ? (this._s.has(c)?this._s.delete(c):this._s.add(c)) : (v?this._s.add(c):this._s.delete(c)); },
                 contains(c){return this._s.has(c);} },
     _listeners:{},
-    value:'', textContent:'', checked:true, disabled:false, files:[], options:[], selected:undefined,
+    value:'', checked:true, disabled:false, files:[], options:[], selected:undefined,
     clientWidth:1200, clientHeight:700, width:0, height:0,
     addEventListener(t,f){ (this._listeners[t] = this._listeners[t]||[]).push(f); },
     removeEventListener(){}, setAttribute(k,v){ this[k]=v; }, getAttribute(k){ return this[k]; },
@@ -88,6 +88,16 @@ function mkEl(tag, id){
     toBlob(cb){ cb(new Blob([new Uint8Array(10)])); },
     toDataURL(){ return 'data:image/png;base64,'; },
   };
+  // Setting textContent replaces everything inside the element, children and all.
+  // The panels rely on that to clear themselves before rebuilding — without it the
+  // old controls stay in the tree and a test reads a sidebar that is two renders
+  // deep, which is how a window appeared to offer a door's Flip button.
+  let _text = '';
+  Object.defineProperty(e, 'textContent', {
+    enumerable: true,
+    get(){ return _text; },
+    set(v){ _text = v == null ? '' : String(v); e.children.length = 0; },
+  });
   // Options assigned via setAttribute('selected') should update the parent value.
   return e;
 }
@@ -158,6 +168,9 @@ const exposed = `
   get pendingDrawn(){return pendingDrawn}, get drawStart(){return drawStart},
   toC, wAng, wLen, setMode, cancelDrawing, setDrawnWallLength,
   dwGeom, dwCorners, ptInDrawnWall, pickAt,
+  ptInOpening, openingBB, inwardFromRoomWall, heightsClash,
+  clearPin, pinFromBB, pinAlong, canPin, canLock, applyPinBox, applyPinWp,
+  applyBoxGap, setOpeningWidth, boxRoomFromPin, clampNote, applyWpDim,
   get fittings(){return fittings}, addFitting, snapToSurface, fittingCorners,
   ptInFitting, fittingBB, drawFittings, FITTING_SPECS, pointInPoly,
   addRadiator, radOutput, RAD_SPECS, RAD_MOUNT_H, RAD_DEFAULTS,
@@ -2211,6 +2224,385 @@ check('a silly plank size stops rather than hanging the browser', () => {
   return t.planksUsed > 0 && ms < 5000
     ? `capped at ${t.planksUsed} planks in ${ms}ms instead of running away`
     : fail(`${t.planksUsed} planks in ${ms}ms`);
+});
+
+// ── Windows on the inside of the wall ────────────────────────────────────────
+// Every label and button the sidebar put up, for checking what is on offer.
+function sidebarText(){
+  const out = [];
+  (function walk(n){
+    if(!n) return;
+    if(n.textContent) out.push(String(n.textContent));
+    for(const kid of n.children || []) walk(kid);
+  })(document.getElementById('selected-info'));
+  return out.join(' | ');
+}
+// Drag an opening onto a wall from inside the room, which is the natural gesture.
+function dragOntoWall(type, cx, cy){
+  if(type === 'door') api.addDoor(); else api.addWindow();
+  const o = api.openings[api.openings.length-1];
+  o.cx = cx; o.cy = cy;
+  api.snapToSurface(o);
+  return o;
+}
+
+check('a window dragged in from inside lands on the inside face', () => {
+  // snapInward was taken from whichever side of the wall line the centre was on
+  // when the drag ended, so approaching from inside the room — the only sensible
+  // way to do it — left every window facing out of the building.
+  const W = 5000, H = 3000;
+  const walls = [['top',2500,40,'y'], ['bottom',2500,H-40,'y'],
+                 ['left',40,1500,'x'], ['right',W-40,1500,'x']];
+  const seen = [];
+  for(const [name, cx, cy, ax] of walls){
+    emptyRoom({roomW:W, roomH:H});
+    const o = dragOntoWall('window', cx, cy);
+    const reveal = o.snapCoord + (o.thickness || 100)*(o.snapInward || 1);
+    const inside = ax === 'y' ? (reveal > 0 && reveal < H) : (reveal > 0 && reveal < W);
+    if(!inside) return fail(`on the ${name} wall the reveal runs to ${reveal}, outside the room`);
+    seen.push(`${name} ${o.snapInward > 0 ? '+' : '-'}`);
+  }
+  return `all four walls face inward: ${seen.join(', ')}`;
+});
+
+check('the whole of a window reveal can be clicked', () => {
+  // The grab box straddled the wall line while the reveal was drawn to one side
+  // of it, so half of what you could see was not clickable.
+  emptyRoom({roomW:5000, roomH:3000});
+  const o = dragOntoWall('window', 2500, 40);
+  const reveal = o.snapCoord + (o.thickness || 100)*(o.snapInward || 1);
+  const mid = (o.snapCoord + reveal)/2;
+  const deep = reveal - 5*(o.snapInward || 1);     // just inside the far edge
+  const far = o.pos + o.width/2 + 500;             // well past the end of it
+  return api.ptInOpening(o.pos, mid, o) && api.ptInOpening(o.pos, deep, o)
+    && !api.ptInOpening(far, mid, o)
+    ? `clickable across the reveal from the wall line to ${Math.round(reveal)}mm, and not beyond its ends`
+    : fail(`mid=${api.ptInOpening(o.pos, mid, o)} deep=${api.ptInOpening(o.pos, deep, o)} far=${api.ptInOpening(far, mid, o)}`);
+});
+
+check('sockets stop facing outward too', () => {
+  const W = 5000, H = 3000;
+  for(const [name, cx, cy, ax] of [['top',2500,40,'y'], ['bottom',2500,H-40,'y'],
+                                   ['left',40,1500,'x'], ['right',W-40,1500,'x']]){
+    emptyRoom({roomW:W, roomH:H});
+    api.addFitting();
+    const f = api.fittings[api.fittings.length-1];
+    f.cx = cx; f.cy = cy; api.snapToSurface(f);
+    const out = f.snapCoord + 30*(f.snapInward || 1);
+    const inside = ax === 'y' ? (out > 0 && out < H) : (out > 0 && out < W);
+    if(!inside) return fail(`a socket on the ${name} wall sits at ${out}`);
+  }
+  return 'all four walls, plate inside the room';
+});
+
+check('an old file with an outward window is put right on load', () => {
+  emptyRoom({roomW:5000, roomH:3000});
+  const o = dragOntoWall('window', 2500, 40);
+  o.snapInward = -1;                       // as every pre-fix file has it stored
+  api.applySnapshot(JSON.parse(JSON.stringify(api.roomData())));
+  return api.openings[0].snapInward === 1
+    ? 'corrected to face into the room'
+    : fail(`still ${api.openings[0].snapInward}`);
+});
+
+check('a door deliberately flipped outward is left alone', () => {
+  // A door really does swing either way, so its Flip button has to mean something
+  // that survives a save.
+  emptyRoom({roomW:5000, roomH:3000});
+  const d = dragOntoWall('door', 2500, 40);
+  d.snapInward = -1;
+  api.applySnapshot(JSON.parse(JSON.stringify(api.roomData())));
+  return api.openings[0].snapInward === -1
+    ? 'kept facing out, as chosen'
+    : fail('the door was overwritten');
+});
+
+check('only a door offers the flip, a window does not', () => {
+  emptyRoom({roomW:5000, roomH:3000});
+  const d = dragOntoWall('door', 2500, 40);
+  api.selectedItem = d; api.showSelected();
+  const doorHas = /Flip opening side/.test(sidebarText());
+  emptyRoom({roomW:5000, roomH:3000});
+  const w = dragOntoWall('window', 2500, 40);
+  api.selectedItem = w; api.showSelected();
+  const windowHas = /Flip opening side/.test(sidebarText());
+  return doorHas && !windowHas
+    ? 'the door has the button, the window has no outside to flip to'
+    : fail(`door=${doorHas} window=${windowHas}`);
+});
+
+// ── Wall units pass over base units ──────────────────────────────────────────
+
+check('a wall unit sits over a base unit instead of shoving it along', () => {
+  emptyRoom({roomW:5000, roomH:3000});
+  const base = dropUnit(600, 1000, 200);
+  document.getElementById('ku-type').value = 'wall';
+  document.getElementById('ku-width').value = '600';
+  api.addKitchenUnit();
+  const wall = api.kitchenUnits[api.kitchenUnits.length-1];
+  wall.cx = 1000; wall.cy = 200; api.snapBox(wall);
+  const b = api.boxBB(base), w = api.boxBB(wall);
+  const overlap = Math.min(b.x2, w.x2) - Math.max(b.x1, w.x1);
+  return overlap > 1 && api.heightsClash(base, wall) === false
+    ? `they share ${Math.round(overlap)}mm of wall, the wall unit at ${wall.mountH}mm clear above`
+    : fail(`overlap ${Math.round(overlap)}mm, heightsClash=${api.heightsClash(base, wall)}`);
+});
+
+check('an overhead unit does not shorten a base unit gap, but a tall one does', () => {
+  emptyRoom({roomW:5000, roomH:3000});
+  const base = dropUnit(600, 1000, 200);
+  const clear = api.boxNearestObjects(base, api.boxBB(base)).gapHi;
+  document.getElementById('ku-type').value = 'wall';
+  document.getElementById('ku-width').value = '600';
+  api.addKitchenUnit();
+  const wu = api.kitchenUnits[api.kitchenUnits.length-1];
+  wu.cx = 2200; wu.cy = 200; api.snapBox(wu);
+  const withWall = api.boxNearestObjects(base, api.boxBB(base)).gapHi;
+  emptyRoom({roomW:5000, roomH:3000});
+  const base2 = dropUnit(600, 1000, 200);
+  document.getElementById('ku-type').value = 'tall';
+  document.getElementById('ku-width').value = '600';
+  api.addKitchenUnit();
+  const tall = api.kitchenUnits[api.kitchenUnits.length-1];
+  tall.cx = 2200; tall.cy = 200; api.snapBox(tall);
+  const withTall = api.boxNearestObjects(base2, api.boxBB(base2)).gapHi;
+  return withWall === clear && withTall < clear
+    ? `gap stayed ${clear}mm under a wall unit and fell to ${withTall}mm against a tall one`
+    : fail(`clear ${clear}, wall unit ${withWall}, tall ${withTall}`);
+});
+
+// ── Pinning and locking ──────────────────────────────────────────────────────
+// Typing a distance fixes that edge; typing anything locks the object. These
+// drive the real dimension tags off the plan, the way a click would, rather than
+// calling the appliers directly.
+function bigRoom(){ emptyRoom({roomW:6000, roomH:4000}); }
+
+function typeDim(item, pick, value){
+  api.selectedItem = item;
+  api.draw();
+  const hit = api.dimHitAreas.find(h => h.tag && pick(h.tag));
+  if(!hit) return null;
+  api.openDim(hit.tag, 100, 100);
+  document.getElementById('dim-inp').value = String(value);
+  api.confirmDim();
+  return document.getElementById('status-msg').textContent;
+}
+function dropDoor(width, cx, cy){
+  api.addDoor();
+  const o = api.openings[api.openings.length-1];
+  o.width = width; o.cx = cx; o.cy = cy;
+  api.snapToSurface(o);
+  return o;
+}
+
+check('typing a distance pins that edge and locks the object', () => {
+  bigRoom();
+  const d = dropDoor(900, 3000, 40);
+  if(d.locked) return fail('a fresh door is already locked');
+  typeDim(d, t => t.type === 'door-dim' && t.which === 'left-gap', 2000);
+  const bb = api.openingBB(d);
+  return d.locked && d.pin && d.pin.side === 'lo' && Math.abs(bb.x1 - 2000) < 0.001
+    ? `left edge pinned at 2000mm, door locked`
+    : fail(`locked=${d.locked} pin=${JSON.stringify(d.pin)} left=${bb.x1}`);
+});
+
+check('resizing a pinned door moves only its far edge', () => {
+  // The case from the brief: pinned 2m from the left, 900 -> 1200, left holds.
+  bigRoom();
+  const d = dropDoor(900, 3000, 40);
+  typeDim(d, t => t.type === 'door-dim' && t.which === 'left-gap', 2000);
+  typeDim(d, t => t.type === 'door-dim' && t.which === 'width', 1200);
+  const bb = api.openingBB(d);
+  return Math.abs(bb.x1 - 2000) < 0.001 && Math.abs(bb.x2 - 3200) < 0.001
+    ? `left held at 2000, right moved 2900 -> 3200`
+    : fail(`left ${bb.x1}, right ${bb.x2}`);
+});
+
+check('the last side typed wins, and then holds through a resize', () => {
+  // Pin from the right after pinning from the left: the door keeps its width and
+  // slides, and the right is the edge that holds next time.
+  bigRoom();
+  const d = dropDoor(900, 3000, 40);
+  typeDim(d, t => t.type === 'door-dim' && t.which === 'left-gap', 2000);
+  typeDim(d, t => t.type === 'door-dim' && t.which === 'width', 1200);
+  typeDim(d, t => t.type === 'door-dim' && t.which === 'right-gap', 1000);
+  const slid = api.openingBB(d);
+  if(d.pin.side !== 'hi') return fail(`pin stayed on the ${d.pin.side} side`);
+  if(Math.abs(d.width - 1200) > 0.001) return fail(`width changed to ${d.width}`);
+  typeDim(d, t => t.type === 'door-dim' && t.which === 'width', 800);
+  const bb = api.openingBB(d);
+  return Math.abs(bb.x2 - 5000) < 0.001 && Math.abs(bb.x1 - 4200) < 0.001
+    ? `slid to ${Math.round(slid.x1)}..${Math.round(slid.x2)} keeping 1200, then right held at 5000`
+    : fail(`left ${bb.x1}, right ${bb.x2}`);
+});
+
+check('a wall piece keeps its length when the other side is typed', () => {
+  // Brief: left gap 2000, then right gap 2000 — length unchanged, pin switches.
+  bigRoom();
+  api.addWallPiece();
+  const p = api.wallPieces[api.wallPieces.length-1];
+  p.horiz = true; p.len = 1000; p.thick = 100; p.cx = 3000; p.cy = 2000;
+  p.orientationLocked = true;                 // as a first snap would have left it
+  api.releaseSnap(p, api.wallPieces.indexOf(p));
+  typeDim(p, t => t.type === 'wp-free' && t.which === 'left-gap', 2000);
+  const afterLeft = api.wpBB(p);
+  typeDim(p, t => t.type === 'wp-free' && t.which === 'right-gap', 2000);
+  const afterRight = api.wpBB(p);
+  return Math.abs(afterLeft.x1 - 2000) < 0.001 && Math.abs(afterRight.x2 - 4000) < 0.001
+    && Math.abs(p.len - 1000) < 0.001 && p.pin.side === 'hi'
+    ? `left 2000 put it at 2000..3000, right 2000 slid it to 3000..4000, still 1000 long`
+    : fail(`${JSON.stringify(afterRight)} len=${p.len} pin=${JSON.stringify(p.pin)}`);
+});
+
+check('a pinned wall piece grows away from its pinned end', () => {
+  bigRoom();
+  api.addWallPiece();
+  const p = api.wallPieces[api.wallPieces.length-1];
+  p.horiz = true; p.len = 1000; p.thick = 100; p.cx = 3000; p.cy = 2000;
+  p.orientationLocked = true;
+  api.releaseSnap(p, api.wallPieces.indexOf(p));
+  typeDim(p, t => t.type === 'wp-free' && t.which === 'right-gap', 2000);
+  typeDim(p, t => t.type === 'wp-free' && t.which === 'len', 1500);
+  const bb = api.wpBB(p);
+  return Math.abs(bb.x2 - 4000) < 0.001 && Math.abs(bb.x1 - 2500) < 0.001
+    ? `right held at 4000 while the left end moved out to 2500`
+    : fail(`x ${bb.x1}..${bb.x2}`);
+});
+
+check('an impossible size stops at the wall and says so', () => {
+  bigRoom();
+  api.addWallPiece();
+  const p = api.wallPieces[api.wallPieces.length-1];
+  p.horiz = true; p.len = 1000; p.thick = 100; p.cx = 3000; p.cy = 2000;
+  p.orientationLocked = true;
+  api.releaseSnap(p, api.wallPieces.indexOf(p));
+  typeDim(p, t => t.type === 'wp-free' && t.which === 'right-gap', 2000);
+  const msg = typeDim(p, t => t.type === 'wp-free' && t.which === 'len', 99999);
+  const bb = api.wpBB(p);
+  return Math.abs(p.len - 4000) < 0.001 && Math.abs(bb.x1) < 0.001 && /limited to 4000mm/.test(msg)
+    ? `stopped at the room wall, 4000mm long — "${msg.split('.')[0]}"`
+    : fail(`len=${p.len} x1=${bb.x1} msg="${msg}"`);
+});
+
+check('a pinned unit widens only as far as its neighbour', () => {
+  // Brief: gap of 0 against a wall, then widen — stops at the next unit.
+  bigRoom();
+  const a = dropUnit(600, 1000, 290);
+  const b = dropUnit(600, 3000, 290);
+  const bLeft = api.boxBB(b).x1;
+  typeDim(a, t => t.type === 'box-gap' && t.side === 'lo', 0);
+  if(Math.abs(api.boxBB(a).x1) > 0.001) return fail(`gap 0 left it at ${api.boxBB(a).x1}`);
+  const msg = typeDim(a, t => t.type === 'box-span', 99999);
+  const bb = api.boxBB(a);
+  return Math.abs(bb.x2 - bLeft) < 0.001 && /limited to/.test(msg)
+    ? `widened from the wall to ${Math.round(bb.x2)}mm, exactly up to the next unit`
+    : fail(`right edge ${bb.x2}, neighbour starts at ${bLeft}, msg "${msg}"`);
+});
+
+check('a gap typed far too large stops at the nearest object', () => {
+  bigRoom();
+  const a = dropUnit(600, 1000, 290);
+  const b = dropUnit(600, 3000, 290);
+  const bLeft = api.boxBB(b).x1;
+  const msg = typeDim(a, t => t.type === 'box-gap' && t.side === 'lo', 99999);
+  const bb = api.boxBB(a);
+  return Math.abs(bb.x2 - bLeft) < 0.001 && /Stopped at the nearest/.test(msg)
+    ? `slid up against the neighbour at ${Math.round(bLeft)}mm rather than off the plan`
+    : fail(`right edge ${bb.x2}, neighbour at ${bLeft}, msg "${msg}"`);
+});
+
+check('a locked object refuses the mouse but still answers a typed figure', () => {
+  bigRoom();
+  const a = dropUnit(600, 1000, 290);
+  typeDim(a, t => t.type === 'box-gap' && t.side === 'lo', 500);
+  if(!a.locked) return fail('typing a figure did not lock it');
+  const held = api.boxBB(a).x1;
+  // pickAt still finds it — pointerdown is what refuses to drag a locked item.
+  if(api.pickAt(a.cx, a.cy) !== a) return fail('a locked unit cannot be selected at all');
+  typeDim(a, t => t.type === 'box-gap' && t.side === 'lo', 900);
+  return Math.abs(held - 500) < 0.001 && Math.abs(api.boxBB(a).x1 - 900) < 0.001
+    ? `held at 500mm, then moved to 900mm when typed`
+    : fail(`${held} then ${api.boxBB(a).x1}`);
+});
+
+check('unlocking clears the pin so the size is free again', () => {
+  bigRoom();
+  const a = dropUnit(600, 1000, 290);
+  typeDim(a, t => t.type === 'box-gap' && t.side === 'lo', 500);
+  if(!a.pin) return fail('no pin was set');
+  a.locked = false; api.clearPin(a);          // what the padlock button does
+  const before = api.boxBB(a).x1;
+  api.applyPinBox(a, 1200);
+  const bb = api.boxBB(a);
+  return !a.pin && Math.abs(bb.x1 - before) > 0.001
+    ? `pin gone, so widening recentred it instead of holding the old edge`
+    : fail(`pin=${JSON.stringify(a.pin)} left ${before} -> ${bb.x1}`);
+});
+
+check('turning a unit clears its pin but leaves it locked', () => {
+  bigRoom();
+  const a = dropUnit(600, 1000, 290);
+  typeDim(a, t => t.type === 'box-gap' && t.side === 'lo', 500);
+  api.setBoxRot(a, (a.rot ?? 0) + 1);
+  api.snapBox(a, {keepOrientation:true});
+  return !a.pin && a.locked
+    ? `pin cleared by the quarter turn, lock kept`
+    : fail(`pin=${JSON.stringify(a.pin)} locked=${a.locked}`);
+});
+
+check('pin and lock survive save, load and undo', () => {
+  bigRoom();
+  const a = dropUnit(600, 1000, 290);
+  typeDim(a, t => t.type === 'box-gap' && t.side === 'lo', 250);
+  const want = JSON.stringify(a.pin);
+  api.applySnapshot(JSON.parse(JSON.stringify(api.roomData())));
+  const loaded = api.kitchenUnits[0];
+  if(JSON.stringify(loaded.pin) !== want || !loaded.locked)
+    return fail(`after load pin=${JSON.stringify(loaded.pin)} locked=${loaded.locked}`);
+  // And through an undo, which restores from the same snapshots.
+  typeDim(loaded, t => t.type === 'box-gap' && t.side === 'lo', 900);
+  api.undo();
+  const back = api.kitchenUnits[0];
+  return JSON.stringify(back.pin) === want && back.locked
+    ? `pin ${want} kept through a save, a load and an undo`
+    : fail(`after undo pin=${JSON.stringify(back.pin)} locked=${back.locked}`);
+});
+
+check('a gap across a snapped wall piece still resizes it, and only locks', () => {
+  // Rule 9: this behaviour predates pinning. The piece grows against the wall it
+  // is attached to, so there is no free edge to pin — just the lock.
+  emptyRoom({roomW:6000, roomH:4000});
+  api.addWallPiece();
+  const p = api.wallPieces[api.wallPieces.length-1];
+  p.cx = 3000; p.cy = 300;
+  p.orientationLocked = true;        // a first snap does this; reSnap alone does not
+  api.reSnap(p, api.wallPieces.indexOf(p));
+  if(p.snappedFace !== 'top') return fail(`snapped to ${p.snappedFace}`);
+  const before = p.len;
+  typeDim(p, t => t.type === 'wp-free' && t.which === 'bottom-gap', 2000);
+  return p.len !== before && p.locked && !p.pin
+    ? `length ${before} -> ${Math.round(p.len)} against its wall, locked, not pinned`
+    : fail(`len ${before} -> ${p.len} locked=${p.locked} pin=${JSON.stringify(p.pin)}`);
+});
+
+check('an angled corner locks but is not pinned', () => {
+  // Rule 11: a corner is set out from its anchor, which stays put.
+  emptyRoom({roomW:6000, roomH:4000, corners:[{rx:6000, ry:0, wa:800, ha:800, rot:1, snapped:true}]});
+  const c = api.corners[0];
+  const msg = typeDim(c, t => t.type === 'cg', 600);
+  return c.locked && !c.pin && !api.canPin(c) && api.canLock(c)
+    ? `locked without a pin — "${(msg||'').split('.').pop().trim()}"`
+    : fail(`locked=${c.locked} pin=${JSON.stringify(c.pin)}`);
+});
+
+check('drawn walls and room labels are left out of it', () => {
+  emptyRoom({roomW:6000, roomH:4000,
+    drawnWalls:[{x1:1000,y1:1000,x2:3000,y2:1000,thick:100}],
+    roomLabels:[{x:2000, y:2000, text:'Kitchen', size:'medium'}]});
+  return !api.canPin(api.drawnWalls[0]) && !api.canLock(api.drawnWalls[0])
+    && !api.canPin(api.roomLabels[0]) && !api.canLock(api.roomLabels[0])
+    ? `neither can be pinned or locked, as asked`
+    : fail('a drawn wall or a label is in scope');
 });
 
 // ── Radiators ────────────────────────────────────────────────────────────────

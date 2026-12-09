@@ -44,8 +44,18 @@ a wall — including to the hypotenuse of an angled corner. Doors draw a leaf an
 quarter-circle swing arc; windows draw a reveal. Sizes, sill height and swing side are
 set in the sidebar.
 
+A window always sits on the **inside** face of its wall. A door does too by default, but
+keeps a **Flip opening side** button, because a door genuinely swings into the room or
+out of it; a window has no outside to sit on, so it has no button. The whole of a
+window's reveal is clickable, not just the strip over the wall line.
+
 **Kitchen units** — base, wall, tall and island, with real carcass and door depths.
 Wall units are drawn dashed to show they are overhead.
+
+Units only get in each other's way when they occupy the same **heights**. A wall unit
+hangs at 1500 and a base unit stands at 0, so in plan they share the same stretch of
+wall on purpose — the base unit goes underneath. A tall unit runs the full height and
+blocks both.
 
 **Sloped ceilings** — angled boxing hanging under the ceiling: a wedge with a level
 top and a sloping underside. The room's ceiling height is never altered; the boxing
@@ -201,6 +211,34 @@ afterwards. They snap to any wall including angled ones, show their code (2G, 1G
 SW, FCU, CCU) in plan, and appear at their true height in Elevation with a dashed
 centre line — which is the view that matters when setting them out. The schedule
 groups them by type and height, so the same socket at two heights lists separately.
+
+### Pinning and locking
+
+Click any dimension on the plan and type a figure, and two things happen.
+
+**A typed distance pins that edge.** Put a door 2000 from the left and the left edge is
+fixed there: widen it from 900 to 1200 and only the right edge moves. Pin it from the
+right instead and the right edge is the one that holds. **The last side typed wins** —
+type 2000 from the left, then 2000 from the right, and the object keeps its size and
+slides, with the right now the fixed edge.
+
+**Any typed figure locks the object.** A locked object stops answering the mouse and
+moves only when another figure is typed; before you have typed anything it drags as
+usual. The padlock in the sidebar reads *Locked to a typed edge* when there is a pin,
+and unlocking clears the pin so it is free again. Turning an object clears the pin too,
+since a quarter turn swaps which way its width and depth run.
+
+Typed positions and sizes **stop at the nearest wall or object** rather than overlapping,
+and say so: *Size limited to 1750mm*, *Stopped at the nearest wall or object*. The limit
+is measured from the pinned edge, so a unit pinned flush to a wall can grow the whole way
+to its neighbour.
+
+It applies to wall pieces, doors, windows, kitchen units, furniture, radiators and
+boxing. Angled corners and sloped ceilings lock but are not pinned — a corner is set out
+from its anchor and a slope from its own run and fall, so there is no edge to hold.
+Drawn walls and room labels are left out of it entirely. A gap typed *across* a wall
+piece that is snapped to a wall still resizes it against that wall, as it always has;
+that only locks it. Pins and locks are saved in the `.room.json` file and survive undo.
 
 **Runs.** Two items on the same wall never overlap: drag one into another and it is
 pushed out to touch. Bring one within 150mm of a neighbour and it clicks flush, so a
