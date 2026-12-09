@@ -275,7 +275,7 @@ const STORE_KEY = 'roomdesigner.autosave.v16';
 // Shown bottom-right so you can tell at a glance which build you are looking at,
 // rather than guessing whether a refresh picked up a new deploy. The line below
 // is rewritten by tools/stamp.js — do not edit it by hand.
-const BUILD = 'v16 · 2026-08-15 19:51';   /*BUILD_STAMP*/
+const BUILD = 'v16 · 2026-12-09 20:48';   /*BUILD_STAMP*/
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Optional features — flip a value here, nothing else, to turn one on or off
@@ -781,6 +781,9 @@ function setBoxRot(b, rot){
   // rotating is how you get a box off a splay. The following snapBox re-seats it
   // against whichever surface its new back now faces.
   unsnapBox(b);
+  // A quarter turn swaps which way width and depth run, so an edge pinned on one
+  // axis no longer means what it did. The lock stays; only the pin goes.
+  clearPin(b);
 }
 
 // Boxing has no front or back, so it turns like a wall piece rather than like a
@@ -790,6 +793,7 @@ function setBoxRot(b, rot){
 // side-on is a stub running out from it, which is a thing joiners actually build.
 function rotateBoxing(b){
   if(isAngled(b)) unsnapBox(b);            // a turn takes it off a splay, as elsewhere
+  clearPin(b);                             // width and depth have swapped axes
   b.horiz = !b.horiz;
   // rot only has to agree with horiz here. It normally records which way the back
   // faces, but boxing has no back — nothing draws a front line on it.
@@ -929,7 +933,8 @@ function settleInRun(b){
     return {lo:bb[key+'1'], hi:bb[key+'2'], half:(bb[key+'2']-bb[key+'1'])/2};
   };
   const neighbours = () => boxes().filter(o =>
-    o !== b && o.snapped && !isAngled(o) && !o.isBoxing && o.snappedFace === face);
+    o !== b && o.snapped && !isAngled(o) && !o.isBoxing && o.snappedFace === face
+    && heightsClash(b, o));            // a wall unit sits over a base unit, not beside it
 
   // 1. Slide out of any overlap, toward whichever side is nearer.
   for(let pass=0; pass<4; pass++){
@@ -1024,6 +1029,7 @@ function separateUnits(b){
     let moved = false;
     for(const o of kitchenUnits){
       if(o === b) continue;
+      if(!heightsClash(b, o)) continue;        // one passes over the other
       const ob = boxBB(o);
       const ox = Math.min(bb.x2, ob.x2) - Math.max(bb.x1, ob.x1);
       const oy = Math.min(bb.y2, ob.y2) - Math.max(bb.y1, ob.y1);
@@ -1105,6 +1111,7 @@ function boxInsideRoom(b){ return itemInsideRoom(b); }
 function rotateWallPiece(p){
   const idx = wallPieces.indexOf(p);
   if(isAngled(p)) unsnapPiece(p);     // a turn takes it off an angled wall
+  clearPin(p);                        // length and thickness have swapped axes
   p.horiz = !p.horiz;
   p.orientationLocked = true;
   clampToRoom(p);
@@ -1279,6 +1286,15 @@ function settleBox(b){
 
 // Nearest obstacle edge either side of a box, measured along the wall it is
 // against. Used for the clickable position dimensions.
+// Two items only get in each other's way if they occupy the same heights. A wall
+// unit hangs at 1500 and a base unit stands at 0, so in plan they share the same
+// strip of wall on purpose — the base unit goes underneath. A tall unit runs the
+// full height and so blocks both. Without this a wall unit shoved base units
+// along the wall and cut their gap dimensions short.
+const itemLo = b => b.mountH ?? 0;
+const itemHi = b => itemLo(b) + (b.height ?? b.totalH ?? 0);
+const heightsClash = (a, b) => itemLo(a) < itemHi(b) - 1 && itemLo(b) < itemHi(a) - 1;
+
 function boxNearestObjects(b, bb){
   const face = b.snappedFace;
   const alongH = face === 'top' || face === 'bottom';
@@ -1299,6 +1315,7 @@ function boxNearestObjects(b, bb){
     if(other.isBoxing) continue;
     // Square items on the same wall, or anything angled that reaches into the band.
     if(isAngled(other) ? !inBand(boxBB(other)) : other.snappedFace !== face) continue;
+    if(!heightsClash(b, other)) continue;      // it passes over or under this one
     obstacles.push(interval(boxBB(other)));
   }
   for(const wp of wallPieces){
@@ -1673,7 +1690,26 @@ function wpFreeDims(p){
   return dims;
 }
 
+// Typing any figure on a wall piece locks it; typing a gap parallel to its wall
+// also pins that edge. A gap perpendicular to the wall it is snapped to already
+// resizes the piece against its anchor — that behaviour predates pinning and is
+// kept, so there is no free edge to pin there, only the lock.
 function applyWpDim(p, which, val){
+  if(which === 'len' || which === 'thick'){
+    applyPinWp(p, which, val);
+  }else{
+    const perp = wpGapIsPerpendicular(p, which);
+    applyWpDimCore(p, which, val);
+    if(!perp){
+      const axis = (which === 'left-gap' || which === 'right-gap') ? 'x' : 'y';
+      const side = (which === 'left-gap' || which === 'top-gap') ? 'lo' : 'hi';
+      pinFromBB(p, axis, side, wpBB(p));
+    }
+  }
+  lockTyped(p);
+}
+
+function applyWpDimCore(p, which, val){
   if(which === 'len'){   p.len = Math.max(50, val);  anchorPiece(p); settlePiece(p); return; }
   if(which === 'thick'){ p.thick = Math.max(10, val); anchorPiece(p); settlePiece(p); return; }
 
@@ -1883,6 +1919,18 @@ function openDim(tag, cx, cy){
   }else if(tag.type === 'slope-drop'){
     lbl.textContent = 'Drop from ceiling before the slope starts';
     inp.value = fmtE(slopeDrop(tag.slope));
+  }else if(tag.type === 'slope-pos'){
+    lbl.textContent = tag.side === 'lo'
+      ? 'From this end of the wall to the slope'
+      : 'From the slope to the far end of the wall';
+    inp.value = fmtE(tag.side === 'lo' ? tag.aLo : tag.len - tag.aHi);
+  }else if(tag.type === 'slope-gap'){
+    const sb = slopeBB(tag.slope);
+    const names = {x:{lo:'left', hi:'right'}, y:{lo:'top', hi:'bottom'}};
+    lbl.textContent = `From the ${names[tag.axis][tag.side]} wall`;
+    inp.value = fmtE(tag.side === 'lo'
+      ? (tag.axis === 'x' ? sb.x1 : sb.y1)
+      : (tag.axis === 'x' ? roomW - sb.x2 : roomH - sb.y2));
   }else if(tag.type === 'floor-row'){
     const t = floorTotals(floor);
     lbl.textContent = tag.which === 'first'
@@ -1901,12 +1949,203 @@ function openDim(tag, cx, cy){
 function closeDim(){ $('dim-editor').style.display = 'none'; activeDim = null; }
 function cancelDim(){ closeDim(); requestDraw(); }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//  Pinning and locking
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Typing a distance onto an object fixes that edge: the object is pinned there,
+// and resizing it afterwards moves only the opposite edge. Typing any figure at
+// all locks the object, so it stops answering the mouse and moves only when
+// another figure is typed. Unlocking clears the pin and hands it back.
+//
+// The last side typed wins. Pin a wall piece 2m from the left, then type 2m from
+// the right, and it keeps its length and slides: the right is now the fixed edge
+// and the left reads whatever is left over.
+
+const UNLOCK_HINT = 'unlock it in the sidebar to drag it again';
+
+// Drawn walls and room labels are deliberately out of scope. A sloped ceiling and
+// an angled corner lock but are not pinned: a corner is set out from its anchor
+// and a slope from its own run and fall, so there is no edge to hold.
+const canPin = it => !!it &&
+  (kitchenUnits.includes(it) || furniture.includes(it) ||
+   wallPieces.includes(it) || openings.includes(it));
+const canLock = it => !!it && (canPin(it) || corners.includes(it) || slopes.includes(it));
+
+// Set when a typed figure could not be honoured in full, so the status line can
+// say what stopped it rather than silently giving a different answer.
+let limitNote = null;
+function clampNote(v, lo, hi, note){
+  if(hi < lo) return v;
+  if(v < lo - 1e-6){ limitNote = note || 'Stopped at the nearest wall or object'; return lo; }
+  if(v > hi + 1e-6){ limitNote = note || 'Stopped at the nearest wall or object'; return hi; }
+  return v;
+}
+
+const clearPin = it => { if(it) delete it.pin; };
+// Typing a figure locks what it was typed on, but only for things in scope: a
+// drawn wall keeps its hand-operated padlock and is never locked out from under
+// the user by a dimension.
+const lockTyped = it => { if(canLock(it)) it.locked = true; };
+function pinFromBB(it, axis, side, bb){
+  if(canPin(it)) it.pin = {axis, side, edge: side === 'lo' ? bb[axis+'1'] : bb[axis+'2']};
+}
+// An opening, or anything lying along a splay, is pinned by its distance along
+// that wall rather than in room coordinates — the wall may run either way, and an
+// angled one runs at neither.
+const pinAlong = (it, side, edge) => { if(canPin(it)) it.pin = {axis:'along', side, edge}; };
+
+// Where the centre must sit to leave the pinned edge where it was typed.
+const pinnedCentre = (pin, span) => pin.side === 'lo' ? pin.edge + span/2 : pin.edge - span/2;
+
+// Which way a box's width runs while it is square to the room.
+const widthAxisOf = b => b.horiz ? 'x' : 'y';
+
+// Say what happened: what stopped the figure, if anything, and that the object is
+// now locked. Called once at the end of every typed value.
+function finishTyped(it, extra){
+  const parts = [];
+  if(extra) parts.push(extra);
+  if(limitNote) parts.push(limitNote);
+  if(it && it.locked) parts.push(`Locked — ${UNLOCK_HINT}`);
+  limitNote = null;
+  if(parts.length) status(parts.join('. '));
+}
+
+// How far a box may grow from its pinned edge before it meets something. The
+// probe is a zero-width box sitting on the pin, so the distance is measured from
+// the pin rather than from the far edge of the body about to be resized —
+// otherwise the item's own other end is the first thing found.
+function boxRoomFromPin(b, pin){
+  const probe = Object.assign({}, boxBB(b));
+  // A hair off the pin, in the direction of growth. An object pinned flush to a
+  // wall sits exactly on that wall's edge, and a probe placed precisely on the pin
+  // would find it on the growing side at a distance of nothing — reporting no room
+  // at all when in fact the whole wall is free.
+  const at = pin.edge + (pin.side === 'lo' ? 0.01 : -0.01);
+  probe[pin.axis+'1'] = at;
+  probe[pin.axis+'2'] = at;
+  const near = boxNearestObjects(b, probe);
+  return Math.max(0, pin.side === 'lo' ? near.nearHi - pin.edge : pin.edge - near.nearLo);
+}
+
+// Resize a kitchen unit or furniture item, holding any pinned edge and stopping
+// at whatever is in the way.
+function applyPinBox(b, newWidth){
+  const pin = b.pin;
+  const holds = pin && !isAngled(b) && pin.axis === widthAxisOf(b);
+  const limit = holds ? boxRoomFromPin(b, pin) : Infinity;
+  b.width = clampNote(Math.max(50, newWidth), 50, Math.max(50, limit),
+                      `Size limited to ${Math.round(Math.max(50, limit))}mm`);
+  anchorBox(b);
+  if(holds){
+    const c = pinnedCentre(pin, b.width);
+    if(pin.axis === 'x') b.cx = c; else b.cy = c;
+    anchorBox(b);
+    clampBoxToRoom(b);        // a pinned box is not settled: the typed edge is the truth
+  }else{
+    settleBox(b);
+  }
+}
+
+// Slide a box along its wall until the chosen gap is the typed figure, and pin
+// the edge that gap was measured from.
+function applyBoxGap(b, side, val){
+  const bb = boxBB(b);
+  const {nearLo, nearHi, alongH} = boxNearestObjects(b, bb);
+  const axis = alongH ? 'x' : 'y';
+  const span = alongH ? bb.x2-bb.x1 : bb.y2-bb.y1;
+  const half = span/2;
+  const slack = Math.max(0, (nearHi - nearLo) - span);
+  const gap = clampNote(Math.max(0, val), 0, slack);
+  const centre = side === 'lo' ? nearLo + gap + half : nearHi - gap - half;
+  if(alongH) b.cx = clamp(centre, half, roomW-half);
+  else       b.cy = clamp(centre, half, roomH-half);
+  anchorBox(b);
+  clampBoxToRoom(b);
+  pinFromBB(b, axis, side, boxBB(b));
+}
+
+// Resize a wall piece along or across itself, holding any pinned edge.
+function applyPinWp(p, which, val){
+  const pin = p.pin;
+  const spanAxis = which === 'len' ? (p.horiz ? 'x' : 'y') : (p.horiz ? 'y' : 'x');
+  const holds = pin && !isAngled(p) && pin.axis === spanAxis;
+  let limit = Infinity;
+  if(holds){
+    const probe = Object.assign({}, wpBB(p));
+    const at = pin.edge + (pin.side === 'lo' ? 0.01 : -0.01);   // see boxRoomFromPin
+    probe[pin.axis+'1'] = at;
+    probe[pin.axis+'2'] = at;
+    const obs = nearestObstacle(probe, p);
+    limit = pin.side === 'lo'
+      ? (pin.axis === 'x' ? obs.right : obs.bottom) - pin.edge
+      : pin.edge - (pin.axis === 'x' ? obs.left : obs.top);
+  }
+  const least = which === 'len' ? 50 : 10;
+  p[which] = clampNote(Math.max(least, val), least, Math.max(least, limit),
+                       `Size limited to ${Math.round(Math.max(least, limit))}mm`);
+  anchorPiece(p);
+  if(holds){
+    const bb = wpBB(p);
+    const span = pin.axis === 'x' ? bb.x2-bb.x1 : bb.y2-bb.y1;
+    const c = pinnedCentre(pin, span);
+    if(pin.axis === 'x') p.cx = c; else p.cy = c;
+    anchorPiece(p);
+    clampToRoom(p);
+  }else{
+    settlePiece(p);
+  }
+}
+
+// Is this gap the one that resizes a snapped piece against its anchor wall? That
+// behaviour predates pinning and is kept: the piece grows or shrinks from the
+// wall it is attached to, so there is no free edge to pin — only the lock.
+function wpGapIsPerpendicular(p, which){
+  if(!p.snapped) return false;
+  const perpX = p.snappedFace === 'left' || p.snappedFace === 'right';
+  return perpX ? (which === 'left-gap' || which === 'right-gap')
+               : (which === 'top-gap'  || which === 'bottom-gap');
+}
+
+// Change an opening's width, holding its pinned edge and stopping at whatever is
+// next along the wall.
+function setOpeningWidth(o, newW){
+  if(o.snapType === 'corner' && o.snapHypLen){
+    const hyp = o.snapHypLen;
+    o.width = clampNote(Math.max(100, newW), 100, hyp,
+                        `Size limited to ${Math.round(hyp)}mm`);
+    if(o.pin){
+      const hw = o.width/2/hyp;
+      o.snapT = clamp(pinnedCentre(o.pin, o.width)/hyp, hw, 1-hw);
+    }
+    o.cx = o.snapP1.x + o.snapT*(o.snapP2.x - o.snapP1.x);
+    o.cy = o.snapP1.y + o.snapT*(o.snapP2.y - o.snapP1.y);
+    return;
+  }
+  if(!o.snapped){ o.width = Math.max(100, newW); return; }
+  const wallLen = o.snapAxis === 'h' ? roomW : roomH;
+  let limit = wallLen;
+  if(o.pin){
+    const dir = o.pin.side === 'lo' ? 1 : -1;
+    const axis = o.snapAxis === 'h' ? 'x' : 'y';
+    const stop = nearestAlongWall(o, o.pin.edge, dir, axis, o.snapCoord, 0, wallLen);
+    limit = Math.abs(stop - o.pin.edge);
+  }
+  o.width = clampNote(Math.max(100, newW), 100, Math.max(100, limit),
+                      `Size limited to ${Math.round(Math.max(100, limit))}mm`);
+  if(o.pin) o.pos = pinnedCentre(o.pin, o.width);
+  o.pos = clamp(o.pos, o.width/2, wallLen - o.width/2);
+  if(o.snapAxis === 'h') o.cx = o.pos; else o.cy = o.pos;
+}
+
 function confirmDim(){
   if(!activeDim) return;
   const val = parseMM($('dim-inp').value);
   if(isNaN(val) || val < 0){ status('Enter a value in mm'); return; }
   pushHistory();
   const tag = activeDim;
+  limitNote = null;
 
   if(tag.type === 'wp-free'){
     applyWpDim(tag.piece, tag.which, val);
@@ -1915,24 +2154,40 @@ function confirmDim(){
     if(tag.axis === 'x'){ const hw = p.horiz ? p.len/2 : p.thick/2; p.cx = clamp(ob.x1 + Math.max(0,val) + hw, hw, roomW-hw); }
     else                { const hh = p.horiz ? p.thick/2 : p.len/2; p.cy = clamp(ob.y1 + Math.max(0,val) + hh, hh, roomH-hh); }
     clampToRoom(p);
+    pinFromBB(p, tag.axis, 'lo', wpBB(p));
+    lockTyped(p);
   }else if(tag.type === 'corner-door-dim'){
     const o = tag.opening, hypLen = o.snapHypLen, hw = o.width/2;
-    if(tag.which === 'width') o.width = Math.max(100, val);
-    else if(tag.which === 'left-gap') o.snapT = clamp((Math.max(0,val)+hw)/hypLen, hw/hypLen, 1-hw/hypLen);
-    else o.snapT = clamp((hypLen - Math.max(0,val) - hw)/hypLen, hw/hypLen, 1-hw/hypLen);
-    o.cx = o.snapP1.x + o.snapT*(o.snapP2.x - o.snapP1.x);
-    o.cy = o.snapP1.y + o.snapT*(o.snapP2.y - o.snapP1.y);
+    if(tag.which === 'width'){
+      setOpeningWidth(o, val);
+    }else{
+      if(tag.which === 'left-gap') o.snapT = clamp((Math.max(0,val)+hw)/hypLen, hw/hypLen, 1-hw/hypLen);
+      else o.snapT = clamp((hypLen - Math.max(0,val) - hw)/hypLen, hw/hypLen, 1-hw/hypLen);
+      const centre = o.snapT*hypLen;
+      pinAlong(o, tag.which === 'left-gap' ? 'lo' : 'hi',
+               tag.which === 'left-gap' ? centre - hw : centre + hw);
+      o.cx = o.snapP1.x + o.snapT*(o.snapP2.x - o.snapP1.x);
+      o.cy = o.snapP1.y + o.snapT*(o.snapP2.y - o.snapP1.y);
+    }
+    lockTyped(o);
   }else if(tag.type === 'door-dim'){
     const o = tag.opening, isH = o.snapAxis === 'h', wallLen = isH ? roomW : roomH;
     if(tag.which === 'width'){
-      o.width = Math.max(100, val);
-      o.pos = clamp(o.pos, o.width/2, wallLen - o.width/2);
-    }else if(tag.which === 'left-gap' || tag.which === 'top-gap'){
-      o.pos = clamp((tag.edge ?? 0) + Math.max(0,val) + o.width/2, o.width/2, wallLen - o.width/2);
+      setOpeningWidth(o, val);
     }else{
-      o.pos = clamp((tag.edge ?? wallLen) - Math.max(0,val) - o.width/2, o.width/2, wallLen - o.width/2);
+      const lo = tag.which === 'left-gap' || tag.which === 'top-gap';
+      const free = lo ? (tag.edge ?? 0) : (tag.edge ?? wallLen);
+      // The gap cannot push the opening past whatever is on its other side.
+      const other = nearestAlongWall(o, free, lo ? 1 : -1, isH ? 'x' : 'y',
+                                     o.snapCoord, 0, wallLen);
+      const slack = Math.max(0, Math.abs(other - free) - o.width);
+      const gap = clampNote(Math.max(0, val), 0, slack);
+      o.pos = clamp(lo ? free + gap + o.width/2 : free - gap - o.width/2,
+                    o.width/2, wallLen - o.width/2);
+      pinAlong(o, lo ? 'lo' : 'hi', lo ? o.pos - o.width/2 : o.pos + o.width/2);
+      if(isH) o.cx = o.pos; else o.cy = o.pos;
     }
-    if(isH) o.cx = o.pos; else o.cy = o.pos;
+    lockTyped(o);
   }else if(tag.type === 'dw-len'){
     const w = tag.wall, len = wLen(w);
     if(len > 0){ const r = val/len; w.x2 = w.x1 + (w.x2-w.x1)*r; w.y2 = w.y1 + (w.y2-w.y1)*r; }
@@ -1943,17 +2198,26 @@ function confirmDim(){
     const w = tag.wall, nY = clamp(tag.side === 'top' ? val : roomH-val, 0, roomH);
     if(tag.ep === 'p1') w.y1 = nY; else w.y2 = nY;
   }else if(tag.type === 'cg'){
+    // An angled corner is set out from its anchor, which stays put — so this
+    // locks it without pinning an edge there is no sensible way to hold.
     applyCornerGap(tag.corner, tag.axis, val);
+    lockTyped(tag.corner);
   }else if(tag.type === 'hyp-span'){
     const it = tag.item;
+    const hyp = it.snapHypLen || (hypOf(it.snapCorner) || {}).len;
     if(it.len !== undefined) it.len = Math.max(50, val); else it.width = Math.max(50, val);
+    if(it.pin && hyp){
+      const span = spanOf(it), hw = span/2/hyp;
+      it.snapT = clamp(pinnedCentre(it.pin, span)/hyp, hw, 1-hw);
+    }
     placeOnHyp(it, it.snapCorner, it.snapT);
+    lockTyped(it);
   }else if(tag.type === 'box-span'){
-    tag.box.width = Math.max(50, val);
-    anchorBox(tag.box);
-    settleBox(tag.box);
+    applyPinBox(tag.box, val);
+    lockTyped(tag.box);
   }else if(tag.type === 'slope-dim'){
     tag.slope[tag.which] = Math.max(100, val);
+    lockTyped(tag.slope);
   }else if(tag.type === 'slope-height'){
     // Solve for whichever end of the run this point is closer to, so the height
     // typed here comes out exactly right.
@@ -1967,25 +2231,42 @@ function confirmDim(){
     // Move the whole wedge up or down, keeping its fall.
     const s = tag.slope;
     setSlope(s, slopeRot(s), Math.max(0, val), slopeFall(s));
+    lockTyped(s);
+  }else if(tag.type === 'slope-gap'){
+    // Slide the wedge across the room, holding it inside the walls.
+    const z = tag.slope, sb = slopeBB(z);
+    const span = tag.axis === 'x' ? sb.x2-sb.x1 : sb.y2-sb.y1;
+    const roomLen = tag.axis === 'x' ? roomW : roomH;
+    const gap = clampNote(Math.max(0, val), 0, Math.max(0, roomLen - span));
+    const lo = tag.side === 'lo' ? gap : roomLen - gap - span;
+    if(tag.axis === 'x') z.cx = lo + span/2; else z.cy = lo + span/2;
+    lockTyped(z);
+  }else if(tag.type === 'slope-pos'){
+    // Slide the wedge along the wall. The move is made in plan along the wall's
+    // own direction, so a mirrored wall needs no special case, and the gap is
+    // held inside the wall so the slope cannot be typed off the end of it.
+    const s = tag.slope, run = tag.aHi - tag.aLo;
+    const gap = clampNote(Math.max(0, val), 0, Math.max(0, tag.len - run));
+    const targetLo = tag.side === 'lo' ? gap : tag.len - gap - run;
+    const move = targetLo - tag.aLo;
+    s.cx += tag.ux*move;
+    s.cy += tag.uy*move;
+    lockTyped(s);
   }else if(tag.type === 'hyp-gap'){
     const it = tag.item, g = itemHypGaps(it);
     if(g){
-      const v = Math.max(0, val), half = spanOf(it)/2;
+      const half = spanOf(it)/2;
+      const slack = Math.max(0, (g.nearHi - g.nearLo) - half*2);
+      const v = clampNote(Math.max(0, val), 0, slack);
       // Move it along the angled wall so the chosen gap becomes val.
       const centre = tag.side === 'lo' ? g.nearLo + v + half : g.nearHi - v - half;
       placeOnHyp(it, it.snapCorner, centre/g.h.len);
+      pinAlong(it, tag.side, tag.side === 'lo' ? centre - half : centre + half);
     }
+    lockTyped(it);
   }else if(tag.type === 'box-gap'){
-    const b = tag.box;
-    const {nearLo, nearHi, alongH} = boxNearestObjects(b, boxBB(b));
-    const v = Math.max(0, val);
-    const half = alongH ? (b.horiz ? b.width/2 : b.depth/2) : (b.horiz ? b.depth/2 : b.width/2);
-    if(alongH){
-      b.cx = tag.side === 'lo' ? clamp(nearLo+v+half, half, roomW-half) : clamp(nearHi-v-half, half, roomW-half);
-    }else{
-      b.cy = tag.side === 'lo' ? clamp(nearLo+v+half, half, roomH-half) : clamp(nearHi-v-half, half, roomH-half);
-    }
-    anchorBox(b);
+    applyBoxGap(tag.box, tag.side, val);
+    lockTyped(tag.box);
   }else if(tag.type === 'floor-row'){
     if(tag.which === 'first') setFirstRowWidth(floor, val);
     else setLastRowWidth(floor, val);
@@ -1995,6 +2276,11 @@ function confirmDim(){
       + `last row ${Math.round(t.lastRowMm)}mm at the ${t.lastRowWall} — ${t.planksUsed} planks`);
   }
 
+  // The floor reports its own result; everything else says what stopped the
+  // figure, if anything, and that it is now locked.
+  if(tag.type !== 'floor-row'){
+    finishTyped(tag.piece || tag.opening || tag.box || tag.item || tag.corner || tag.slope);
+  }
   closeDim();
   showSelected();
   requestDraw();
@@ -2935,15 +3221,33 @@ function drawElevItem(it, info){
 // walls as well as the four room walls.
 function slopeOnWall(info, s){
   const bb = slopeBB(s), N = 200;
+  const inside = a => {
+    const p = elevPlanPointAt(info, a);
+    return p.x >= bb.x1 && p.x <= bb.x2 && p.y >= bb.y1 && p.y <= bb.y2;
+  };
   let aLo = null, aHi = null;
   for(let i=0; i<=N; i++){
     const a = info.len*i/N;
-    const p = elevPlanPointAt(info, a);
-    if(p.x < bb.x1 || p.x > bb.x2 || p.y < bb.y1 || p.y > bb.y2) continue;
+    if(!inside(a)) continue;
     if(aLo === null) aLo = a;
     aHi = a;
   }
   if(aLo === null) return null;
+  // The scan above is coarse — one step is 41mm on an 8.2m wall — which is fine
+  // for shading a zone but hopeless for a dimension you set out from. Close in on
+  // each edge from the first sample that fell outside it. Bisection rather than a
+  // finer scan, because this also has to hold for a wall running at an angle.
+  const step = info.len/N;
+  const edge = (inA, outA) => {
+    let i = inA, o = outA;
+    for(let k=0; k<24 && Math.abs(i-o) > 0.005; k++){
+      const m = (i+o)/2;
+      if(inside(m)) i = m; else o = m;
+    }
+    return i;
+  };
+  if(aLo > 0)        aLo = edge(aLo, Math.max(0, aLo - step));
+  if(aHi < info.len) aHi = edge(aHi, Math.min(info.len, aHi + step));
   const span = s.axis === 'x' ? bb.x2-bb.x1 : bb.y2-bb.y1;
   const tAt = a => {
     if(span <= 0) return 0;
@@ -3038,7 +3342,33 @@ function drawSlopeElevDims(info){
       drawDimLine(ceil.x, ceil.y, under.x, under.y, fmtD(drop), 1,
         {type:'slope-drop', slope:s}, selectedItem === s);
     }
+
+    // Where it sits along the wall. The heights say how low the slope is; this
+    // says where it is, which is the other half of setting one out. The run
+    // itself is a plain label — its size is typed in plan or in the sidebar.
+    drawSlopePosDims(info, s, on);
   }
+}
+
+// A chain under the elevation: wall end to the slope, the slope's run, then the
+// slope to the far end. The two gaps are typed to slide it along the wall.
+function drawSlopePosDims(info, s, on){
+  const run = on.aHi - on.aLo;
+  if(run < 1) return;
+  const sel = selectedItem === s;
+  const y = toE(0, 0).y + 18;                 // just above the wall-length line
+  const x0 = toE(0, 0).x, x1 = toE(info.len, 0).x;
+  const xLo = toE(on.aLo, 0).x, xHi = toE(on.aHi, 0).x;
+  // Which way the wall runs in plan, per millimetre along it. Taken from the
+  // elevation's own mapping so the two mirrored walls need no special case.
+  const q0 = elevPlanPointAt(info, 0), q1 = elevPlanPointAt(info, 1);
+  const base = {slope:s, aLo:on.aLo, aHi:on.aHi, len:info.len, ux:q1.x-q0.x, uy:q1.y-q0.y};
+  const gapLo = Math.round(on.aLo), gapHi = Math.round(info.len - on.aHi);
+  if(gapLo > 0)
+    drawDimLine(x0, y, xLo, y, fmtD(gapLo), 0, Object.assign({type:'slope-pos', side:'lo'}, base), sel);
+  drawDimLine(xLo, y, xHi, y, fmtD(Math.round(run)), 0, null, sel);
+  if(gapHi > 0)
+    drawDimLine(xHi, y, x1, y, fmtD(gapHi), 0, Object.assign({type:'slope-pos', side:'hi'}, base), sel);
 }
 
 // Outline in warning colour anything taller than the ceiling above it, which is
@@ -3162,8 +3492,14 @@ function snapToSurface(d){
   d.snapType = 'axis';
   d.snapAxis = bestAxis.axis;
   d.snapCoord = bestAxis.coord;
-  // snapInward points from the wall surface into the room.
-  d.snapInward = isH ? (d.cy < bestAxis.coord ? 1 : -1) : (d.cx < bestAxis.coord ? 1 : -1);
+  // snapInward points from the wall surface into the room. On one of the four
+  // room walls the room decides that, not the drag: this used to be taken from
+  // which side of the wall line the centre happened to be on when the pointer was
+  // released, so dragging in from inside the room — the natural gesture — left
+  // the opening facing out of the building. On the face of an internal stub both
+  // sides are room, so there the drag side is as good a guide as any.
+  d.snapInward = inwardFromRoomWall(bestAxis.axis, bestAxis.coord)
+    ?? (isH ? (d.cy < bestAxis.coord ? 1 : -1) : (d.cx < bestAxis.coord ? 1 : -1));
   d.pos = clamp(sg(isH ? d.cx : d.cy), hw, wallLen-hw);
   if(isH){ d.cy = bestAxis.coord; d.cx = d.pos; } else { d.cx = bestAxis.coord; d.cy = d.pos; }
   d.snapCorner = null;
@@ -3454,6 +3790,24 @@ function drawSlopeDims(s, bb){
   const a = toC(bb.x1, bb.y1), b = toC(bb.x2, bb.y2);
   drawDimLine(a.x, b.y, b.x, b.y, fmtD(s.width), 1, {type:'slope-dim', slope:s, which:'width'}, true);
   drawDimLine(b.x, a.y, b.x, b.y, fmtD(s.depth), 1, {type:'slope-dim', slope:s, which:'depth'}, true);
+
+  // Where it sits, as well as how big it is: the gap to each room wall, typed to
+  // move it. Measured to the walls rather than to whatever is on the floor,
+  // because a sloped ceiling is set out from the room, not from the furniture
+  // under it. Size here, then check and adjust the heights in Elevation.
+  const mx = (a.x + b.x)/2, my = (a.y + b.y)/2;
+  const w0 = toC(0, 0), w1 = toC(roomW, roomH);
+  const gaps = [
+    {v:bb.x1,        x1:w0.x, y1:my, x2:a.x,  y2:my, axis:'x', side:'lo'},
+    {v:roomW-bb.x2,  x1:b.x,  y1:my, x2:w1.x, y2:my, axis:'x', side:'hi'},
+    {v:bb.y1,        x1:mx,   y1:w0.y, x2:mx, y2:a.y, axis:'y', side:'lo'},
+    {v:roomH-bb.y2,  x1:mx,   y1:b.y,  x2:mx, y2:w1.y, axis:'y', side:'hi'},
+  ];
+  for(const g of gaps){
+    if(g.v < 1) continue;                       // flush to that wall, nothing to say
+    drawDimLine(g.x1, g.y1, g.x2, g.y2, fmtD(Math.round(g.v)), 0,
+      {type:'slope-gap', slope:s, axis:g.axis, side:g.side}, true);
+  }
 }
 
 // Boxing rides on the furniture collection, so it inherits wall snapping, angled
@@ -4102,6 +4456,20 @@ function drawFittingRunDims(f){
   }
 }
 
+// Which way is "into the room" from a wall surface, or null for the face of an
+// internal stub, where both sides are room. Shared by openings and by sockets,
+// which snap through the same code and flipped outward the same way.
+function inwardFromRoomWall(axis, coord){
+  if(axis === 'h'){
+    if(Math.abs(coord) < 1) return 1;             // top wall: into the room is +y
+    if(Math.abs(coord - roomH) < 1) return -1;    // bottom wall
+  }else{
+    if(Math.abs(coord) < 1) return 1;             // left wall: into the room is +x
+    if(Math.abs(coord - roomW) < 1) return -1;    // right wall
+  }
+  return null;
+}
+
 function openingBB(o){
   const hw = o.width/2, ht = (o.thickness || WALL_T)/2;
   if(!o.snapped && o.cx !== undefined) return {x1:o.cx-hw, y1:o.cy-ht, x2:o.cx+hw, y2:o.cy+ht};
@@ -4133,6 +4501,19 @@ function ptInOpening(mx, my, o){
     const leaf = o.width - 2*ARCH;
     if(isH) return mx>=o.pos-hw && mx<=o.pos+hw && Math.abs(my-wc) < leaf;
     return my>=o.pos-hw && my<=o.pos+hw && Math.abs(mx-wc) < leaf;
+  }
+  // A window is drawn as a reveal running from the wall line into the room, but
+  // its bounding box straddles that line, so only half of what you can see was
+  // clickable — and a 100mm band is a couple of pixels at a sensible zoom. Grab
+  // anywhere on the reveal, with a margin that stays a few pixels wide however
+  // far out the view is.
+  if(o.snapped && o.type === 'window' && o.snapAxis){
+    const isH = o.snapAxis === 'h', wc = o.snapCoord, hw = o.width/2;
+    const reveal = wc + (o.thickness || WALL_T) * (o.snapInward || 1);
+    const tol = Math.max(25, 7/Math.max(scale, 1e-6));
+    const lo = Math.min(wc, reveal) - tol, hi = Math.max(wc, reveal) + tol;
+    if(isH) return mx>=o.pos-hw && mx<=o.pos+hw && my>=lo && my<=hi;
+    return my>=o.pos-hw && my<=o.pos+hw && mx>=lo && mx<=hi;
   }
   return false;
 }
@@ -4612,6 +4993,14 @@ function applySnapshot(s){
     f.color ??= spec.color;
     f.cx ??= roomW/2;
     f.cy ??= roomH/2;
+  }
+  // A window has no business sitting on the outside face of a wall, and every file
+  // saved before this was fixed has some that do. Doors are left alone: they carry
+  // a Flip button, so an outward-facing one may well have been meant.
+  for(const o of openings){
+    if(o.type !== 'window' || o.snapType === 'corner' || !o.snapped) continue;
+    const want = inwardFromRoomWall(o.snapAxis, o.snapCoord);
+    if(want !== null) o.snapInward = want;
   }
   // Files from older versions can be missing any of these, so every field the
   // renderer relies on is backfilled from the spec table.
@@ -5379,8 +5768,18 @@ function btn(text, onclick, cls){
   return el('button', {text, cls:cls || '', onclick});
 }
 function lockBtn(it){
-  return btn(it.locked ? 'Locked — click to unlock' : 'Lock position',
-    () => { it.locked = !it.locked; showSelected(); requestDraw(); },
+  const pinned = !!it.pin;
+  return btn(it.locked ? (pinned ? 'Locked to a typed edge — click to unlock' : 'Locked — click to unlock')
+                       : 'Lock position',
+    () => {
+      pushHistory();
+      it.locked = !it.locked;
+      // Unlocking hands the object back to the mouse, so the pinned edge goes
+      // with it — otherwise the next size change would still snap back to a
+      // figure typed long ago.
+      if(!it.locked){ clearPin(it); status('Unlocked — drag it as usual'); }
+      showSelected(); requestDraw();
+    },
     it.locked ? 'on' : '');
 }
 const delBtn = () => btn('Delete', deleteSelected);
@@ -5545,8 +5944,8 @@ function showSelected(){
         : it.snapped ? 'Snapped to ' + it.snappedEdge : 'Not snapped — drag to a wall'),
       readout('Runs', isAngled(it) ? 'along the angled wall'
                                    : it.horiz ? 'left to right' : 'up and down'),
-      numField('Length (mm)', it.len, v => { it.len = Math.max(50,v); anchorPiece(it); settlePiece(it); }, {min:50}),
-      numField('Thickness (mm)', it.thick, v => { it.thick = Math.max(10,v); anchorPiece(it); settlePiece(it); }, {min:10}),
+      numField('Length (mm)', it.len, v => { applyPinWp(it, 'len', v); lockTyped(it); finishTyped(it); }, {min:50}),
+      numField('Thickness (mm)', it.thick, v => { applyPinWp(it, 'thick', v); lockTyped(it); finishTyped(it); }, {min:10}),
       btn('↻ Rotate 90°', () => {
         pushHistory();
         rotateWallPiece(it);
@@ -5572,11 +5971,9 @@ function showSelected(){
       ? (it.snapType === 'corner' ? 'On an angled corner' : 'On a wall')
       : 'Floating — drag it to a wall'));
     info.append(numField('Width (mm)', it.width, v => {
-      it.width = Math.max(100, v);
-      if(it.snapped && it.snapType === 'axis'){
-        const wallLen = it.snapAxis === 'h' ? roomW : roomH;
-        it.pos = clamp(it.pos, it.width/2, wallLen - it.width/2);
-      }
+      setOpeningWidth(it, v);
+      lockTyped(it);
+      finishTyped(it);
     }, {min:100}));
     info.append(numField('Height (mm)', it.height, v => { it.height = Math.max(100,v); }, {min:100}));
     if(isDoor){
@@ -5594,7 +5991,9 @@ function showSelected(){
         + (((it.sill ?? 1100) + (it.height ?? 1000)) > roomCeil ? ' — above the ceiling' : '')}));
     }
     info.append(numField('Wall thickness (mm)', it.thickness ?? 100, v => { it.thickness = Math.max(10,v); }, {min:10}));
-    if(it.snapped){
+    // A door genuinely swings into the room or out of it, so it keeps the choice.
+    // A window has no outside face to sit on, so it does not get the button.
+    if(it.snapped && isDoor){
       info.append(btn('Flip opening side', () => {
         pushHistory(); it.snapInward = (it.snapInward || 1) * -1; requestDraw();
       }));
@@ -5701,7 +6100,7 @@ function showSelected(){
         snapBox(it);
       }),
       selField('Width (mm)', KU_WIDTHS.map(w => [w, w+'mm']), it.width, v => {
-        it.width = parseInt(v,10); anchorBox(it); settleBox(it);
+        applyPinBox(it, parseInt(v,10)); lockTyped(it); finishTyped(it);
       }),
       numField('Carcass depth (mm)', it.carcassDepth, v => {
         it.carcassDepth = Math.max(50,v); it.depth = it.carcassDepth + it.doorDepth; anchorBox(it); settleBox(it);
@@ -5771,8 +6170,8 @@ function showSelected(){
     info.append(
       heading(it.label),
       readout('Status', boxWhere(it)),
-      numField('Width (mm)', it.width, v => { it.width = Math.max(50,v); anchorBox(it); settleBox(it); }, {min:50}),
-      numField('Depth (mm)', it.depth, v => { it.depth = Math.max(50,v); anchorBox(it); settleBox(it); }, {min:50}),
+      numField('Width (mm)', it.width, v => { applyPinBox(it, v); lockTyped(it); finishTyped(it); }, {min:50}),
+      numField('Depth (mm)', it.depth, v => { it.depth = Math.max(50,v); anchorBox(it); settleBox(it); lockTyped(it); finishTyped(it); }, {min:50}),
       numField('Height (mm)', it.height, v => { it.height = Math.max(50,v); }, {min:50}),
       numField('Height off floor (mm)', it.mountH ?? 0, v => { it.mountH = Math.max(0,v); }),
       el('div', {cls:'hint', text:'Footprint ' + fmtD(it.width) + ' × ' + fmtD(it.depth)}),
