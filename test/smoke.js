@@ -1126,6 +1126,78 @@ check('a slope running along a wall offers two editable heights in elevation', (
     : fail(`t values ${ts.map(t => t.toFixed(2)).join(', ')} are not at the two ends`);
 });
 
+check('plan dimensions where a slope sits as well as how big it is', () => {
+  emptyRoom();
+  api.addSlope();
+  const z = api.slopes[0];
+  z.cx = 2000; z.cy = 1500; z.width = 1200; z.depth = 800;
+  api.selectedItem = z;
+  api.draw();
+  const gaps = api.dimHitAreas.filter(h => h.tag && h.tag.type === 'slope-gap');
+  const size = api.dimHitAreas.filter(h => h.tag && h.tag.type === 'slope-dim');
+  const bb = api.slopeBB(z);
+  const want = {x_lo:bb.x1, x_hi:api.roomW-bb.x2, y_lo:bb.y1, y_hi:api.roomH-bb.y2};
+  const got = {};
+  for(const g of gaps) got[g.tag.axis+'_'+g.tag.side] = true;
+  return gaps.length === 4 && size.length === 2 && Object.keys(got).length === 4
+    && want.x_lo + (bb.x2-bb.x1) + want.x_hi === api.roomW
+    ? `four gaps and two sizes — ${Math.round(want.x_lo)} + 1200 + ${Math.round(want.x_hi)} = ${api.roomW}mm across`
+    : fail(`${gaps.length} gaps, ${size.length} sizes, sides ${Object.keys(got).join(',')}`);
+});
+
+check('typing a gap in plan moves the slope without resizing it', () => {
+  emptyRoom();
+  api.addSlope();
+  const z = api.slopes[0];
+  z.cx = 2000; z.cy = 1500; z.width = 1200; z.depth = 800;
+  api.selectedItem = z;
+  api.draw();
+  const tag = api.dimHitAreas.find(h => h.tag && h.tag.type === 'slope-gap'
+    && h.tag.axis === 'x' && h.tag.side === 'lo').tag;
+  api.openDim(tag, 100, 100);
+  document.getElementById('dim-inp').value = '750';
+  api.confirmDim();
+  const bb = api.slopeBB(z);
+  return Math.abs(bb.x1 - 750) < 0.001 && z.width === 1200 && z.depth === 800
+    && Math.abs(z.cy - 1500) < 0.001 && z.locked
+    ? `left gap set to 750mm, still 1200×800, and locked`
+    : fail(`x1=${bb.x1} w=${z.width} d=${z.depth} cy=${z.cy} locked=${z.locked}`);
+});
+
+check('a plan gap typed too large stops at the far wall', () => {
+  emptyRoom();
+  api.addSlope();
+  const z = api.slopes[0];
+  z.cx = 2000; z.cy = 1500; z.width = 1200; z.depth = 800;
+  api.selectedItem = z;
+  api.draw();
+  const tag = api.dimHitAreas.find(h => h.tag && h.tag.type === 'slope-gap'
+    && h.tag.axis === 'y' && h.tag.side === 'lo').tag;
+  api.openDim(tag, 100, 100);
+  document.getElementById('dim-inp').value = '99999';
+  api.confirmDim();
+  const msg = document.getElementById('status-msg').textContent;
+  const bb = api.slopeBB(z);
+  return Math.abs(bb.y2 - api.roomH) < 0.001 && /Stopped at the nearest/.test(msg)
+    ? `pushed down to the bottom wall at ${Math.round(bb.y2)}mm and stopped`
+    : fail(`y2=${bb.y2} roomH=${api.roomH} msg="${msg}"`);
+});
+
+check('a gap is dropped when the slope is flush to that wall', () => {
+  emptyRoom();
+  api.addSlope();
+  const z = api.slopes[0];
+  z.width = 1200; z.depth = 800;
+  z.cx = 600; z.cy = 1500;                 // flush to the left wall
+  api.selectedItem = z;
+  api.draw();
+  const sides = api.dimHitAreas.filter(h => h.tag && h.tag.type === 'slope-gap')
+    .map(h => h.tag.axis + '_' + h.tag.side);
+  return !sides.includes('x_lo') && sides.includes('x_hi')
+    ? `no left gap drawn when it is against that wall; the other three remain`
+    : fail(`sides drawn: ${sides.join(',')}`);
+});
+
 // Set a slope ramping along the top wall and read its elevation dimensions.
 function slopeOnTopWall(){
   emptyRoom();

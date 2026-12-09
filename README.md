@@ -71,7 +71,11 @@ end, with an arrow up the slope and a dashed line where the underside passes 200
 In Elevation the ceiling stays where it is and the boxing is drawn as a hatched
 wedge below it, with the lowest clear height called out. Anything taller than the
 clear height above it — a 2100mm tall unit under 1400mm of clearance — is outlined
-in red and labelled with the overshoot. Both heights can be set by clicking them in
+in red and labelled with the overshoot. In plan, a selected slope is dimensioned both ways: its size, and the gap to each of the
+four walls. Click any gap and type it to move it. So the zone is sized and placed in
+plan, then checked and adjusted in Elevation.
+
+Both heights can be set by clicking them in
 Elevation as well as in the sidebar, and a chain under the elevation gives its
 **position along that wall** — the gap to one end, the run, the gap to the other.
 Click either gap and type it to slide the slope along the wall; the size and the

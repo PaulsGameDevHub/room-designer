@@ -275,7 +275,7 @@ const STORE_KEY = 'roomdesigner.autosave.v16';
 // Shown bottom-right so you can tell at a glance which build you are looking at,
 // rather than guessing whether a refresh picked up a new deploy. The line below
 // is rewritten by tools/stamp.js — do not edit it by hand.
-const BUILD = 'v16 · 2026-12-09 20:42';   /*BUILD_STAMP*/
+const BUILD = 'v16 · 2026-12-09 20:48';   /*BUILD_STAMP*/
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Optional features — flip a value here, nothing else, to turn one on or off
@@ -1924,6 +1924,13 @@ function openDim(tag, cx, cy){
       ? 'From this end of the wall to the slope'
       : 'From the slope to the far end of the wall';
     inp.value = fmtE(tag.side === 'lo' ? tag.aLo : tag.len - tag.aHi);
+  }else if(tag.type === 'slope-gap'){
+    const sb = slopeBB(tag.slope);
+    const names = {x:{lo:'left', hi:'right'}, y:{lo:'top', hi:'bottom'}};
+    lbl.textContent = `From the ${names[tag.axis][tag.side]} wall`;
+    inp.value = fmtE(tag.side === 'lo'
+      ? (tag.axis === 'x' ? sb.x1 : sb.y1)
+      : (tag.axis === 'x' ? roomW - sb.x2 : roomH - sb.y2));
   }else if(tag.type === 'floor-row'){
     const t = floorTotals(floor);
     lbl.textContent = tag.which === 'first'
@@ -2225,6 +2232,15 @@ function confirmDim(){
     const s = tag.slope;
     setSlope(s, slopeRot(s), Math.max(0, val), slopeFall(s));
     lockTyped(s);
+  }else if(tag.type === 'slope-gap'){
+    // Slide the wedge across the room, holding it inside the walls.
+    const z = tag.slope, sb = slopeBB(z);
+    const span = tag.axis === 'x' ? sb.x2-sb.x1 : sb.y2-sb.y1;
+    const roomLen = tag.axis === 'x' ? roomW : roomH;
+    const gap = clampNote(Math.max(0, val), 0, Math.max(0, roomLen - span));
+    const lo = tag.side === 'lo' ? gap : roomLen - gap - span;
+    if(tag.axis === 'x') z.cx = lo + span/2; else z.cy = lo + span/2;
+    lockTyped(z);
   }else if(tag.type === 'slope-pos'){
     // Slide the wedge along the wall. The move is made in plan along the wall's
     // own direction, so a mirrored wall needs no special case, and the gap is
@@ -3774,6 +3790,24 @@ function drawSlopeDims(s, bb){
   const a = toC(bb.x1, bb.y1), b = toC(bb.x2, bb.y2);
   drawDimLine(a.x, b.y, b.x, b.y, fmtD(s.width), 1, {type:'slope-dim', slope:s, which:'width'}, true);
   drawDimLine(b.x, a.y, b.x, b.y, fmtD(s.depth), 1, {type:'slope-dim', slope:s, which:'depth'}, true);
+
+  // Where it sits, as well as how big it is: the gap to each room wall, typed to
+  // move it. Measured to the walls rather than to whatever is on the floor,
+  // because a sloped ceiling is set out from the room, not from the furniture
+  // under it. Size here, then check and adjust the heights in Elevation.
+  const mx = (a.x + b.x)/2, my = (a.y + b.y)/2;
+  const w0 = toC(0, 0), w1 = toC(roomW, roomH);
+  const gaps = [
+    {v:bb.x1,        x1:w0.x, y1:my, x2:a.x,  y2:my, axis:'x', side:'lo'},
+    {v:roomW-bb.x2,  x1:b.x,  y1:my, x2:w1.x, y2:my, axis:'x', side:'hi'},
+    {v:bb.y1,        x1:mx,   y1:w0.y, x2:mx, y2:a.y, axis:'y', side:'lo'},
+    {v:roomH-bb.y2,  x1:mx,   y1:b.y,  x2:mx, y2:w1.y, axis:'y', side:'hi'},
+  ];
+  for(const g of gaps){
+    if(g.v < 1) continue;                       // flush to that wall, nothing to say
+    drawDimLine(g.x1, g.y1, g.x2, g.y2, fmtD(Math.round(g.v)), 0,
+      {type:'slope-gap', slope:s, axis:g.axis, side:g.side}, true);
+  }
 }
 
 // Boxing rides on the furniture collection, so it inherits wall snapping, angled
