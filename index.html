@@ -127,6 +127,8 @@ table.sched tr.total td{font-weight:600;border-top:1px solid var(--bd);border-bo
       <option value="100">1:100</option>
       <option value="200">1:200</option>
     </select>
+    <button onclick="exportGLB()" title="3D room shell for ArtiCAD — walls, openings, floor and ceiling">GLB</button>
+    <label style="font-size:11px;color:var(--fg);" title="Include skirting and coving in the GLB"><input type="checkbox" id="glb-trim" style="width:auto;"> trim</label>
     <div class="sep"></div>
     <button onclick="saveRoom()" title="Ctrl+S">Save</button>
     <button onclick="document.getElementById('load-input').click()">Load</button>
@@ -275,7 +277,7 @@ const STORE_KEY = 'roomdesigner.autosave.v16';
 // Shown bottom-right so you can tell at a glance which build you are looking at,
 // rather than guessing whether a refresh picked up a new deploy. The line below
 // is rewritten by tools/stamp.js — do not edit it by hand.
-const BUILD = 'v16 · 2026-12-09 20:48';   /*BUILD_STAMP*/
+const BUILD = 'v16 · 2026-12-17 19:08';   /*BUILD_STAMP*/
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Optional features — flip a value here, nothing else, to turn one on or off
@@ -7476,6 +7478,404 @@ function exportPNG(){
     status('PNG saved at ' + (W*dpr) + '×' + (H*dpr) + 'px');
   }, 'image/png');
   draw();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  GLB export — the room shell, for ArtiCAD
+//
+//  Written to match the glTF ArtiCAD itself exports, so the geometry can go
+//  back the other way: metres, Y up, floor at y=0, every mesh baked into world
+//  space with no node transforms, flat-shaded and doubleSided. The part that
+//  actually carries meaning is extras.context on each node — ArtiCAD's own
+//  export tags every node that way (wall, floor, ceiling, window_frame,
+//  window_glass, skirting, coving, architrave, externaldoor, doorhandle) and
+//  we reuse that vocabulary verbatim rather than inventing names.
+//
+//  Only the shell goes out: walls, angled corners, returns, drawn walls, the
+//  floor and ceiling, and the openings cut through them. No units, no
+//  furniture, nothing from a catalogue.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ArtiCAD's vocabulary. Anything we emit has to come from this list.
+const GLB_CONTEXTS = ['wall', 'floor', 'ceiling', 'skirting', 'coving', 'architrave',
+                      'window_frame', 'window_glass', 'externaldoor', 'doorhandle'];
+
+const GLB_MATERIALS = {
+  wall:         {name:'Wall',         rgb:[0.93, 0.92, 0.89]},
+  floor:        {name:'Floor',        rgb:[0.62, 0.47, 0.32]},
+  ceiling:      {name:'Ceiling',      rgb:[0.97, 0.97, 0.97]},
+  window_frame: {name:'Window Frame', rgb:[0.95, 0.95, 0.95]},
+  window_glass: {name:'Glass',        rgb:[0.72, 0.85, 0.90], alpha:0.25},
+  skirting:     {name:'Skirting',     rgb:[0.97, 0.97, 0.97]},
+  coving:       {name:'Coving',       rgb:[0.97, 0.97, 0.97]},
+};
+
+const GLASS_T = 6;        // pane thickness, mm
+const FRAME_W = 50;       // window frame bar width, mm
+
+// ── The room as a set of straight wall runs ────────────────────────────────
+//
+// A run is a line in plan with a thickness measured along its normal: room
+// walls extrude outward from their inside face, returns and drawn walls
+// straddle their own centre line. Openings and angled-corner notches are then
+// just intervals along the run, which keeps straight walls and the hypotenuse
+// of an angled corner on exactly the same code path.
+
+const runAlong = (r, p) => (p.x - r.x)*r.ux + (p.y - r.y)*r.uy;
+const runPerp   = (r, p) => (p.x - r.x)*r.nx + (p.y - r.y)*r.ny;
+
+function makeRun(x, y, ux, uy, len, nx, ny, off1, off2){
+  return {x, y, ux, uy, len, nx, ny, off1, off2, holes:[], cuts:[]};
+}
+
+// A point on the run's line, `along` down it and `off` out along its normal.
+function runPoint(r, along, off){
+  return {x: r.x + r.ux*along + r.nx*off,
+          y: r.y + r.uy*along + r.ny*off};
+}
+
+// The plan footprint of a slice of a run, as a four-point polygon.
+function runSlice(r, a1, a2){
+  return [runPoint(r, a1, r.off1), runPoint(r, a2, r.off1),
+          runPoint(r, a2, r.off2), runPoint(r, a1, r.off2)];
+}
+
+function wallRuns(){
+  const T = WALL_T, runs = [];
+
+  // The four room walls, clockwise, each raised outward from its inside face —
+  // so the run's own line is the measurement the room is quoted by.
+  runs.push(makeRun(0,     0,      1,  0, roomW, 0, -1, 0, T));   // top
+  runs.push(makeRun(roomW, 0,      0,  1, roomH, 1,  0, 0, T));   // right
+  runs.push(makeRun(roomW, roomH, -1,  0, roomW, 0,  1, 0, T));   // bottom
+  runs.push(makeRun(0,     roomH,  0, -1, roomH, -1, 0, 0, T));   // left
+  const roomRuns = runs.length;
+
+  // Angled corners: a wall along the hypotenuse, plus a notch out of each of
+  // the two walls the corner sits across.
+  for(const c of corners){
+    const h = hypOf(c);
+    if(!h) continue;
+    const run = makeRun(h.p1.x, h.p1.y, h.ux, h.uy, h.len, -h.nx, -h.ny, 0, T);
+    run.corner = c;
+    runs.push(run);
+    const geo = cornerGeometry(c), apex = geo[0];
+    for(const p of [geo[1], geo[2]]){
+      for(let i = 0; i < roomRuns; i++){
+        const r = runs[i];
+        if(Math.abs(runPerp(r, apex)) > 1 || Math.abs(runPerp(r, p)) > 1) continue;
+        const a = runAlong(r, apex), b = runAlong(r, p);
+        r.cuts.push([Math.min(a, b), Math.max(a, b)]);
+      }
+    }
+  }
+
+  // Returns and internal pieces straddle their own centre line.
+  for(const p of wallPieces){
+    const span = spanOf(p), depth = depthOf(p);
+    if(span < 1) continue;
+    const {ux, uy, vx, vy} = itemAxes(p);
+    runs.push(makeRun(p.cx - ux*span/2, p.cy - uy*span/2, ux, uy, span,
+                      vx, vy, -depth/2, depth/2));
+  }
+
+  // Walls drawn freehand.
+  for(const w of drawnWalls){
+    const dx = w.x2 - w.x1, dy = w.y2 - w.y1;
+    const len = Math.hypot(dx, dy);
+    if(len < 1) continue;
+    const t = w.thick || WALL_T;
+    runs.push(makeRun(w.x1, w.y1, dx/len, dy/len, len, -dy/len, dx/len, -t/2, t/2));
+  }
+
+  // Drop every opening into the run it was snapped to. A corner-snapped
+  // opening names its corner outright; everything else is matched by landing
+  // on the run's line, within its own thickness.
+  for(const o of openings){
+    if(!o.snapped || !(o.width > 0)) continue;
+    let run = null, along = null;
+    if(o.snapType === 'corner' && o.snapCorner){
+      run = runs.find(r => r.corner === o.snapCorner);
+      if(run) along = (o.snapT ?? 0.5)*run.len;
+    }else{
+      const c = o.snapAxis === 'h' ? {x:o.pos, y:o.snapCoord}
+              : o.snapAxis === 'v' ? {x:o.snapCoord, y:o.pos} : null;
+      if(c){
+        for(const r of runs){
+          const perp = runPerp(r, c), a = runAlong(r, c);
+          const reach = Math.max(Math.abs(r.off1), Math.abs(r.off2)) + 1;
+          if(Math.abs(perp) > reach || a < -1 || a > r.len + 1) continue;
+          run = r; along = a; break;
+        }
+      }
+    }
+    if(!run || along === null) continue;
+    const half = o.width/2;
+    run.holes.push({
+      o,
+      a1: clamp(along - half, 0, run.len),
+      a2: clamp(along + half, 0, run.len),
+      sill: o.type === 'door' ? 0 : (o.sill ?? 1100),
+      height: o.height ?? (o.type === 'door' ? 2030 : 1000),
+    });
+  }
+  return runs;
+}
+
+// The inside face of the room as a polygon, with any angled corner cut off.
+// Walked clockwise, so each corner is replaced by the point on the wall we
+// arrive along followed by the point on the wall we leave along.
+function roomFloorPoly(){
+  const at = (x, y) => corners.find(c => {
+    const g = cornerGeometry(c)[0];
+    return Math.abs(g.x - x) < 1 && Math.abs(g.y - y) < 1;
+  });
+  const out = [];
+  const step = (x, y, pickFirst) => {
+    const c = at(x, y);
+    if(!c){ out.push({x, y}); return; }
+    const g = cornerGeometry(c);
+    // One of the two points moves in x (it sits on a horizontal wall), the
+    // other in y. pickFirst names which of those we meet first going clockwise.
+    const horiz = Math.abs(g[1].y - g[0].y) < 1 ? g[1] : g[2];
+    const vert  = horiz === g[1] ? g[2] : g[1];
+    const first = pickFirst === 'h' ? horiz : vert;
+    out.push(first, first === horiz ? vert : horiz);
+  };
+  step(0,     0,     'v');   // arrive down the left wall, leave along the top
+  step(roomW, 0,     'h');
+  step(roomW, roomH, 'v');
+  step(0,     roomH, 'h');
+  return out;
+}
+
+// ── Turning that into meshes ──────────────────────────────────────────────
+
+function roomShellParts(opts){
+  const o = Object.assign({trim:false, glazing:true, doorLeaf:false}, opts);
+  const H = roomCeil, parts = [];
+  const prism = (context, pts, z1, z2) => {
+    if(pts && pts.length >= 3 && z2 - z1 > 0.5) parts.push({context, pts, z1, z2});
+  };
+  const flat = (context, pts, z, up) => {
+    if(pts && pts.length >= 3) parts.push({context, pts, z, up});
+  };
+
+  for(const r of wallRuns()){
+    // Everything that interrupts the full-height wall, in order along the run.
+    const breaks = r.cuts.map(c => ({a1:c[0], a2:c[1], cut:true}))
+      .concat(r.holes.map(h => ({a1:h.a1, a2:h.a2, hole:h})))
+      .sort((p, q) => p.a1 - q.a1);
+
+    // Skirting and coving hug the inside face, which is the off1 side. Coving
+    // runs the whole wall — it is above every head — but skirting has to stop
+    // at anything that reaches the floor, which means doorways.
+    const inner = (a1, a2, d) => [runPoint(r, a1, r.off1), runPoint(r, a2, r.off1),
+                                  runPoint(r, a2, r.off1 - d), runPoint(r, a1, r.off1 - d)];
+    const skirt = (a1, a2) => { if(o.trim && a2 - a1 > 1) prism('skirting', inner(a1, a2, 18), 0, 100); };
+    if(o.trim) prism('coving', inner(0, r.len, 75), H - 75, H);
+
+    let at = 0, skirtFrom = 0;
+    for(const b of breaks){
+      if(b.a1 > at) prism('wall', runSlice(r, at, b.a1), 0, H);
+      at = Math.max(at, b.a2);
+      if(b.cut){ skirt(skirtFrom, b.a1); skirtFrom = b.a2; continue; }
+      const h = b.hole, head = h.sill + h.height;
+      const pts = runSlice(r, b.a1, b.a2);
+      prism('wall', pts, 0, h.sill);        // under a window
+      prism('wall', pts, head, H);          // over the opening
+      if(h.sill < 1){ skirt(skirtFrom, b.a1); skirtFrom = b.a2; }
+      if(h.o.type === 'window' && o.glazing) glazeOpening(parts, r, b.a1, b.a2, h);
+      if(h.o.type === 'door' && o.doorLeaf)
+        prism('externaldoor', runSlice2(r, b.a1 + ARCH, b.a2 - ARCH, 30), 0, head - 40);
+    }
+    if(at < r.len) prism('wall', runSlice(r, at, r.len), 0, H);
+    skirt(skirtFrom, r.len);
+  }
+
+  const poly = roomFloorPoly();
+  flat('floor', poly, 0, true);
+  flat('ceiling', poly, H, false);
+  return parts;
+}
+
+// A slice of a run narrowed to a given thickness about its own centre line —
+// used for a door leaf sitting inside the reveal.
+function runSlice2(r, a1, a2, thick){
+  const mid = (r.off1 + r.off2)/2;
+  return [runPoint(r, a1, mid - thick/2), runPoint(r, a2, mid - thick/2),
+          runPoint(r, a2, mid + thick/2), runPoint(r, a1, mid + thick/2)];
+}
+
+// Four frame bars round the reveal plus a pane in the middle, so the opening
+// reads as a window rather than as a hole somebody forgot to fill.
+function glazeOpening(parts, r, a1, a2, h){
+  const head = h.sill + h.height;
+  const frame = (x1, x2, z1, z2) => {
+    if(x2 - x1 > 0.5 && z2 - z1 > 0.5)
+      parts.push({context:'window_frame', pts:runSlice2(r, x1, x2, 60), z1, z2});
+  };
+  frame(a1, a2, h.sill, h.sill + FRAME_W);          // cill
+  frame(a1, a2, head - FRAME_W, head);              // head
+  frame(a1, a1 + FRAME_W, h.sill, head);            // jambs
+  frame(a2 - FRAME_W, a2, h.sill, head);
+  if(a2 - a1 > FRAME_W*2 && h.height > FRAME_W*2)
+    parts.push({context:'window_glass', z1:h.sill + FRAME_W, z2:head - FRAME_W,
+                pts:runSlice2(r, a1 + FRAME_W, a2 - FRAME_W, GLASS_T)});
+}
+
+// ── The glTF binary itself ────────────────────────────────────────────────
+
+// Plan millimetres to glTF metres, and the axis swap in one place: plan x
+// stays x, plan y becomes z, and height becomes y.
+const glbVert = (x, y, z) => [x/1000, z/1000, y/1000];
+
+function glbFaces(part){
+  const faces = [];
+  const pts = part.pts;
+  if(part.up !== undefined){
+    // A flat panel: one polygon, fanned into triangles.
+    faces.push({ring: pts.map(p => glbVert(p.x, p.y, part.z)),
+                n: part.up ? [0, 1, 0] : [0, -1, 0]});
+    return faces;
+  }
+  const lo = pts.map(p => glbVert(p.x, p.y, part.z1));
+  const hi = pts.map(p => glbVert(p.x, p.y, part.z2));
+  faces.push({ring: lo.slice().reverse(), n:[0, -1, 0]});
+  faces.push({ring: hi, n:[0, 1, 0]});
+  // Centroid, so each side's normal can be pushed away from the solid.
+  let cx = 0, cz = 0;
+  for(const p of pts){ cx += p.x; cz += p.y; }
+  cx /= pts.length; cz /= pts.length;
+  for(let i = 0; i < pts.length; i++){
+    const j = (i + 1) % pts.length;
+    const dx = pts[j].x - pts[i].x, dy = pts[j].y - pts[i].y;
+    const len = Math.hypot(dx, dy);
+    if(len < 0.01) continue;
+    let nx = dy/len, nz = -dx/len;
+    const mx = (pts[i].x + pts[j].x)/2 - cx, mz = (pts[i].y + pts[j].y)/2 - cz;
+    if(nx*mx + nz*mz < 0){ nx = -nx; nz = -nz; }
+    faces.push({ring:[lo[i], lo[j], hi[j], hi[i]], n:[nx, 0, nz]});
+  }
+  return faces;
+}
+
+function buildGlb(parts, meta){
+  const json = {
+    asset: {generator:'Room Designer ' + (typeof BUILD === 'string' ? BUILD : ''),
+            version:'2.0', extras:{exportVersion:1}},
+    scene: 0, scenes:[{nodes:[]}],
+    nodes: [], meshes: [], materials: [],
+    accessors: [], bufferViews: [], buffers: [],
+  };
+  if(meta) json.scenes[0].extras = meta;
+
+  const chunks = [];
+  let at = 0;
+  const addView = (bytes, target) => {
+    while(at % 4){ chunks.push(new Uint8Array([0])); at++; }
+    json.bufferViews.push({buffer:0, byteOffset:at, byteLength:bytes.byteLength,
+                           ...(target ? {target} : {})});
+    chunks.push(bytes);
+    at += bytes.byteLength;
+    return json.bufferViews.length - 1;
+  };
+
+  const matIndex = {};
+  const materialFor = context => {
+    if(matIndex[context] !== undefined) return matIndex[context];
+    const m = GLB_MATERIALS[context] || GLB_MATERIALS.wall;
+    const mat = {
+      name: m.name,
+      doubleSided: true,
+      pbrMetallicRoughness: {
+        baseColorFactor: [m.rgb[0], m.rgb[1], m.rgb[2], m.alpha ?? 1],
+        metallicFactor: 0, roughnessFactor: 0.8,
+      },
+    };
+    if(m.alpha !== undefined && m.alpha < 1) mat.alphaMode = 'BLEND';
+    json.materials.push(mat);
+    return (matIndex[context] = json.materials.length - 1);
+  };
+
+  for(const part of parts){
+    const faces = glbFaces(part);
+    const pos = [], nrm = [], idx = [];
+    for(const f of faces){
+      const base = pos.length/3;
+      for(const v of f.ring){ pos.push(v[0], v[1], v[2]); nrm.push(f.n[0], f.n[1], f.n[2]); }
+      for(let k = 1; k + 1 < f.ring.length; k++) idx.push(base, base + k, base + k + 1);
+    }
+    if(!idx.length) continue;
+
+    const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+    for(let i = 0; i < pos.length; i += 3)
+      for(let k = 0; k < 3; k++){
+        if(pos[i+k] < min[k]) min[k] = pos[i+k];
+        if(pos[i+k] > max[k]) max[k] = pos[i+k];
+      }
+
+    const posView = addView(new Uint8Array(new Float32Array(pos).buffer), 34962);
+    const nrmView = addView(new Uint8Array(new Float32Array(nrm).buffer), 34962);
+    const idxView = addView(new Uint8Array(new Uint32Array(idx).buffer), 34963);
+    json.accessors.push({bufferView:posView, componentType:5126, count:pos.length/3,
+                         type:'VEC3', min, max});
+    json.accessors.push({bufferView:nrmView, componentType:5126, count:nrm.length/3,
+                         type:'VEC3'});
+    json.accessors.push({bufferView:idxView, componentType:5125, count:idx.length,
+                         type:'SCALAR'});
+    const a = json.accessors.length;
+    json.meshes.push({primitives:[{attributes:{POSITION:a-3, NORMAL:a-2}, indices:a-1,
+                                   material:materialFor(part.context)}]});
+    json.nodes.push({mesh:json.meshes.length - 1, extras:{context:part.context}});
+    json.scenes[0].nodes.push(json.nodes.length - 1);
+  }
+
+  // Assemble the binary chunk, then the JSON chunk, then the header.
+  const binLen = at;
+  const bin = new Uint8Array(binLen + ((4 - binLen % 4) % 4));
+  let p = 0;
+  for(const c of chunks){ bin.set(c, p); p += c.byteLength; }
+  json.buffers.push({byteLength: bin.byteLength});
+
+  // Pad the encoded bytes, not the string: the generator stamp carries a
+  // multi-byte character, so character count is not byte count.
+  const raw = new TextEncoder().encode(JSON.stringify(json));
+  const jsonBytes = new Uint8Array(raw.byteLength + ((4 - raw.byteLength % 4) % 4));
+  jsonBytes.fill(0x20);
+  jsonBytes.set(raw, 0);
+
+  const total = 12 + 8 + jsonBytes.byteLength + 8 + bin.byteLength;
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, 0x46546C67, true);          // 'glTF'
+  dv.setUint32(4, 2, true);
+  dv.setUint32(8, total, true);
+  dv.setUint32(12, jsonBytes.byteLength, true);
+  dv.setUint32(16, 0x4E4F534A, true);         // 'JSON'
+  out.set(jsonBytes, 20);
+  const binAt = 20 + jsonBytes.byteLength;
+  dv.setUint32(binAt, bin.byteLength, true);
+  dv.setUint32(binAt + 4, 0x004E4942, true);  // 'BIN'
+  out.set(bin, binAt + 8);
+  return out.buffer;
+}
+
+function exportGLB(){
+  try{
+    const trim = !!($('glb-trim') && $('glb-trim').checked);
+    const parts = roomShellParts({trim});
+    const buf = buildGlb(parts, {room:roomName || 'Room', roomW, roomH, roomCeil, units:'m'});
+    downloadBlob(new Blob([buf], {type:'model/gltf-binary'}), `${safeName()}-${roomW}x${roomH}.glb`);
+    const walls = parts.filter(p => p.context === 'wall').length;
+    const glass = parts.filter(p => p.context === 'window_glass').length;
+    status(`GLB saved — ${roomW}×${roomH}×${roomCeil}mm, ${walls} wall pieces`
+      + (glass ? `, ${glass} window${glass > 1 ? 's' : ''}` : '')
+      + `, ${(buf.byteLength/1024).toFixed(0)}KB. Metres, Y up, for ArtiCAD.`);
+  }catch(err){
+    status('GLB export failed: ' + err.message);
+    console.error(err);
+  }
 }
 // ═══════════════════════════════════════════════════════════════════════════
 //  Save, load and autosave

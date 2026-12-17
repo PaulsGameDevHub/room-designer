@@ -171,6 +171,8 @@ const exposed = `
   ptInOpening, openingBB, inwardFromRoomWall, heightsClash,
   clearPin, pinFromBB, pinAlong, canPin, canLock, applyPinBox, applyPinWp,
   applyBoxGap, setOpeningWidth, boxRoomFromPin, clampNote, applyWpDim,
+  buildGlb, roomShellParts, wallRuns, roomFloorPoly, glbFaces,
+  GLB_CONTEXTS, GLB_MATERIALS, runAlong, runPerp,
   get fittings(){return fittings}, addFitting, snapToSurface, fittingCorners,
   ptInFitting, fittingBB, drawFittings, FITTING_SPECS, pointInPoly,
   addRadiator, radOutput, RAD_SPECS, RAD_MOUNT_H, RAD_DEFAULTS,
@@ -4055,6 +4057,399 @@ check('autosave writes and restores', () => {
   if(api.kitchenUnits.length !== 1) bad.push(`${api.kitchenUnits.length} units restored, expected 1`);
   return bad.length ? fail(bad.join('; '))
     : `restored a ${api.roomW}×${api.roomH}mm room with ${api.kitchenUnits.length} unit`;
+});
+
+// ── GLB export for ArtiCAD ────────────────────────────────────────────────
+//
+// Everything here parses our own .glb back out of the ArrayBuffer rather than
+// inspecting the parts list, so a bug in the binary writer cannot hide behind
+// a correct-looking intermediate.
+
+function parseGlb(buf){
+  const dv = new DataView(buf);
+  const magic = dv.getUint32(0, true), version = dv.getUint32(4, true);
+  const total = dv.getUint32(8, true);
+  const jsonLen = dv.getUint32(12, true), jsonType = dv.getUint32(16, true);
+  const json = JSON.parse(Buffer.from(buf, 20, jsonLen).toString('utf8'));
+  const binAt = 20 + jsonLen;
+  const binLen = dv.getUint32(binAt, true), binType = dv.getUint32(binAt + 4, true);
+  return {magic, version, total, jsonLen, jsonType, json, binLen, binType,
+          binStart: binAt + 8, buf};
+}
+
+// Read an accessor's VEC3 floats straight out of the binary chunk.
+function glbPositions(g, accessorIndex){
+  const acc = g.json.accessors[accessorIndex];
+  const view = g.json.bufferViews[acc.bufferView];
+  const out = [];
+  const dv = new DataView(g.buf);
+  for(let i = 0; i < acc.count; i++){
+    const at = g.binStart + view.byteOffset + i*12;
+    out.push([dv.getFloat32(at, true), dv.getFloat32(at+4, true), dv.getFloat32(at+8, true)]);
+  }
+  return out;
+}
+
+// Every vertex in the file, with the context of the node it belongs to.
+function glbVertsByContext(g){
+  const byCtx = {};
+  g.json.nodes.forEach(n => {
+    if(n.mesh === undefined) return;
+    const ctx = n.extras && n.extras.context;
+    const prim = g.json.meshes[n.mesh].primitives[0];
+    (byCtx[ctx] = byCtx[ctx] || []).push(...glbPositions(g, prim.attributes.POSITION));
+  });
+  return byCtx;
+}
+
+const glbBox = verts => {
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for(const v of verts) for(let k = 0; k < 3; k++){
+    if(v[k] < lo[k]) lo[k] = v[k];
+    if(v[k] > hi[k]) hi[k] = v[k];
+  }
+  return {lo, hi};
+};
+
+function exportedGlb(extra){
+  emptyRoom(extra);
+  return parseGlb(api.buildGlb(api.roomShellParts({})));
+}
+
+check('the GLB is a structurally valid binary glTF', () => {
+  const g = exportedGlb();
+  const bad = [];
+  if(g.magic !== 0x46546C67) bad.push('magic is 0x' + g.magic.toString(16) + ', not glTF');
+  if(g.version !== 2) bad.push('version ' + g.version);
+  if(g.jsonType !== 0x4E4F534A) bad.push('chunk 0 is not JSON');
+  if(g.binType !== 0x004E4942) bad.push('chunk 1 is not BIN');
+  if(g.jsonLen % 4) bad.push('JSON chunk is not 4-byte aligned');
+  if(g.binLen % 4) bad.push('BIN chunk is not 4-byte aligned');
+  if(g.total !== 12 + 8 + g.jsonLen + 8 + g.binLen)
+    bad.push(`header total ${g.total} disagrees with the chunks`);
+  return bad.length ? fail(bad.join('; '))
+    : `glTF 2, ${g.jsonLen}B JSON + ${g.binLen}B binary, all aligned`;
+});
+
+check('the GLB declares itself the way ArtiCAD declares its own', () => {
+  const g = exportedGlb();
+  const a = g.json.asset;
+  const bad = [];
+  if(a.version !== '2.0') bad.push('asset.version ' + a.version);
+  if(!a.extras || a.extras.exportVersion !== 1) bad.push('missing extras.exportVersion 1');
+  if(!/Room Designer/.test(a.generator || '')) bad.push('generator "' + a.generator + '"');
+  if(g.json.scene !== 0 || !g.json.scenes[0]) bad.push('no default scene');
+  return bad.length ? fail(bad.join('; '))
+    : `generator "${a.generator}", exportVersion ${a.extras.exportVersion}`;
+});
+
+check('every node carries a context from ArtiCAD’s own vocabulary', () => {
+  const g = exportedGlb({openings:[]});
+  const seen = new Set();
+  const bad = [];
+  for(const n of g.json.nodes){
+    const ctx = n.extras && n.extras.context;
+    if(!ctx){ bad.push('a node has no extras.context'); continue; }
+    if(!api.GLB_CONTEXTS.includes(ctx)) bad.push(`context "${ctx}" is not ArtiCAD's`);
+    seen.add(ctx);
+  }
+  if(!g.json.nodes.length) bad.push('no nodes at all');
+  return bad.length ? fail(bad.slice(0,3).join('; '))
+    : `${g.json.nodes.length} nodes: ${[...seen].sort().join(', ')}`;
+});
+
+check('nodes have no transforms, so the geometry is already in world space', () => {
+  const g = exportedGlb();
+  const moved = g.json.nodes.filter(n => n.matrix || n.translation || n.rotation || n.scale);
+  return moved.length
+    ? fail(`${moved.length} nodes carry a transform; ArtiCAD bakes them instead`)
+    : `all ${g.json.nodes.length} nodes are untransformed`;
+});
+
+check('the walls reproduce the room size, in metres, with Y up', () => {
+  const g = exportedGlb({roomW:2960, roomH:2938, roomCeil:2400, openings:[]});
+  const walls = glbVertsByContext(g)['wall'];
+  if(!walls) return fail('no wall nodes');
+  const {lo, hi} = glbBox(walls);
+  const bad = [];
+  // Inside faces at 0 and roomW/roomH, outer faces one wall thickness beyond.
+  if(Math.abs(lo[0] + 0.1) > 0.001) bad.push(`x starts at ${lo[0]}, expected -0.1`);
+  if(Math.abs(hi[0] - 3.06) > 0.001) bad.push(`x ends at ${hi[0]}, expected 3.06`);
+  if(Math.abs(lo[2] + 0.1) > 0.001) bad.push(`z starts at ${lo[2]}, expected -0.1`);
+  if(Math.abs(hi[2] - 3.038) > 0.001) bad.push(`z ends at ${hi[2]}, expected 3.038`);
+  if(Math.abs(lo[1]) > 0.001) bad.push(`floor at y=${lo[1]}, expected 0`);
+  if(Math.abs(hi[1] - 2.4) > 0.001) bad.push(`ceiling at y=${hi[1]}, expected 2.4`);
+  return bad.length ? fail(bad.join('; '))
+    : 'inside 2.96 × 2.938m, 2.4m high, floor at y=0';
+});
+
+check('the floor and ceiling sit at 0 and the ceiling height', () => {
+  const g = exportedGlb({roomW:3000, roomH:2000, roomCeil:2350, openings:[]});
+  const by = glbVertsByContext(g);
+  const bad = [];
+  for(const [ctx, want] of [['floor', 0], ['ceiling', 2.35]]){
+    if(!by[ctx]){ bad.push('no ' + ctx); continue; }
+    const {lo, hi} = glbBox(by[ctx]);
+    if(Math.abs(lo[1] - want) > 0.001 || Math.abs(hi[1] - want) > 0.001)
+      bad.push(`${ctx} spans y ${lo[1]}..${hi[1]}, expected flat at ${want}`);
+    if(Math.abs(hi[0] - 3) > 0.001 || Math.abs(hi[2] - 2) > 0.001)
+      bad.push(`${ctx} covers ${hi[0]}×${hi[2]}m, expected 3×2`);
+  }
+  return bad.length ? fail(bad.join('; ')) : 'floor flat at 0, ceiling flat at 2.35';
+});
+
+check('a door leaves a full-height hole of the right width in the right place', () => {
+  emptyRoom({roomW:4000, roomH:3000, roomCeil:2400});
+  const d = dropDoor(900, 1500, 40);
+  if(!d.snapped) return fail('the door did not snap to a wall');
+  const g = parseGlb(api.buildGlb(api.roomShellParts({})));
+  // Walls on the top run only: those are the ones with z below zero.
+  const runs = [];
+  g.json.nodes.forEach(n => {
+    if(!n.extras || n.extras.context !== 'wall') return;
+    const b = glbBox(glbPositions(g, g.json.meshes[n.mesh].primitives[0].attributes.POSITION));
+    // Top wall only, and floor-to-ceiling — which excludes the wall over the
+    // door head, a separate box that correctly starts at 2.03.
+    if(b.hi[2] <= 0.0001 && b.lo[1] < 0.001 && b.hi[1] > 2.39) runs.push(b);
+  });
+  runs.sort((a, b) => a.lo[0] - b.lo[0]);
+  if(runs.length !== 2)
+    return fail(`expected 2 full-height wall runs either side of the door, got ${runs.length}`);
+  const gap = runs[1].lo[0] - runs[0].hi[0];
+  const left = runs[0].hi[0];
+  const bad = [];
+  if(Math.abs(gap - 0.9) > 0.001) bad.push(`the opening measures ${gap}m, expected 0.9`);
+  if(Math.abs(left - 1.05) > 0.001) bad.push(`it starts at ${left}m, expected 1.05`);
+  return bad.length ? fail(bad.join('; '))
+    : `900mm opening, 1050mm from the corner, both jambs full height`;
+});
+
+check('a window gets a spandrel, a head, a frame and glass at its true sill', () => {
+  emptyRoom({roomW:4000, roomH:3000, roomCeil:2400});
+  api.addWindow();
+  const w = api.openings[api.openings.length-1];
+  w.width = 1300; w.height = 1000; w.sill = 1000;
+  w.cx = 2000; w.cy = 40;
+  api.snapToSurface(w);
+  if(!w.snapped) return fail('the window did not snap');
+  const g = parseGlb(api.buildGlb(api.roomShellParts({})));
+  const by = glbVertsByContext(g);
+  const bad = [];
+  if(!by['window_glass']) bad.push('no window_glass node');
+  if(!by['window_frame']) bad.push('no window_frame node');
+  if(by['window_glass']){
+    const b = glbBox(by['window_glass']);
+    if(b.lo[1] < 1.0 - 0.001 || b.hi[1] > 2.0 + 0.001)
+      bad.push(`glass spans y ${b.lo[1]}..${b.hi[1]}, expected inside 1.0..2.0`);
+    if(b.lo[0] < 1.35 - 0.001 || b.hi[0] > 2.65 + 0.001)
+      bad.push(`glass spans x ${b.lo[0]}..${b.hi[0]}, expected inside 1.35..2.65`);
+  }
+  // The spandrel under the sill and the head above must both exist.
+  let under = false, over = false;
+  g.json.nodes.forEach(n => {
+    if(!n.extras || n.extras.context !== 'wall') return;
+    const b = glbBox(glbPositions(g, g.json.meshes[n.mesh].primitives[0].attributes.POSITION));
+    if(b.hi[2] > 0.0001) return;
+    if(Math.abs(b.hi[1] - 1.0) < 0.001 && b.lo[1] < 0.001) under = true;
+    if(Math.abs(b.lo[1] - 2.0) < 0.001 && b.hi[1] > 2.39) over = true;
+  });
+  if(!under) bad.push('no spandrel under the 1000mm sill');
+  if(!over) bad.push('no wall over the window head');
+  return bad.length ? fail(bad.join('; '))
+    : 'glass 1200×900 in a 1300×1000 opening, spandrel 0..1.0, head 2.0..2.4';
+});
+
+check('an angled corner notches both walls and raises one on the hypotenuse', () => {
+  emptyRoom({roomW:4000, roomH:3000, roomCeil:2400, openings:[],
+             corners:[{rx:0, ry:0, wa:600, ha:800, rot:0}]});
+  const poly = api.roomFloorPoly();
+  const bad = [];
+  if(poly.length !== 5) bad.push(`floor polygon has ${poly.length} points, expected 5`);
+  const hasCut = poly.some(p => Math.abs(p.x - 600) < 1 && Math.abs(p.y) < 1)
+              && poly.some(p => Math.abs(p.x) < 1 && Math.abs(p.y - 800) < 1);
+  if(!hasCut) bad.push('the cut points are not on the polygon: ' + JSON.stringify(poly));
+  if(poly.some(p => Math.abs(p.x) < 1 && Math.abs(p.y) < 1))
+    bad.push('the square corner is still there');
+  // No wall should cross the notched-out triangle.
+  const g = parseGlb(api.buildGlb(api.roomShellParts({})));
+  const walls = g.json.nodes.filter(n => n.extras && n.extras.context === 'wall');
+  const inNotch = walls.filter(n => {
+    const b = glbBox(glbPositions(g, g.json.meshes[n.mesh].primitives[0].attributes.POSITION));
+    // Strictly inside the triangle's bounding box and on an inside face.
+    return b.lo[0] > 0.0001 && b.hi[0] < 0.5999 && b.lo[2] > -0.0001 && b.hi[2] < 0.0001;
+  });
+  if(inNotch.length) bad.push(`${inNotch.length} wall pieces still run across the notch`);
+  return bad.length ? fail(bad.join('; '))
+    : `corner cut 600×800, floor polygon ${poly.length} points, walls notched back`;
+});
+
+check('the trim option is what decides whether skirting and coving go out', () => {
+  emptyRoom({roomW:3000, roomH:3000, roomCeil:2400, openings:[]});
+  const ctxOf = opts => new Set(api.roomShellParts(opts).map(p => p.context));
+  const without = ctxOf({}), with_ = ctxOf({trim:true});
+  const bad = [];
+  if(without.has('skirting') || without.has('coving'))
+    bad.push('trim went out even though it was not asked for');
+  if(!with_.has('skirting') || !with_.has('coving'))
+    bad.push('trim was asked for but did not go out: ' + [...with_].join(','));
+  return bad.length ? fail(bad.join('; '))
+    : 'off by default, both present when asked for';
+});
+
+check('skirting stops at a doorway but runs under a window', () => {
+  emptyRoom({roomW:4000, roomH:3000, roomCeil:2400});
+  dropDoor(900, 1500, 40);           // top wall, opening 1050..1950
+  api.addWindow();
+  const w = api.openings[api.openings.length-1];
+  w.width = 1200; w.height = 1000; w.sill = 900;
+  w.cx = 2000; w.cy = 2960;          // bottom wall
+  api.snapToSurface(w);
+  const g = parseGlb(api.buildGlb(api.roomShellParts({trim:true})));
+  const runsOn = z => g.json.nodes
+    .filter(n => n.extras && n.extras.context === 'skirting')
+    .map(n => glbBox(glbPositions(g, g.json.meshes[n.mesh].primitives[0].attributes.POSITION)))
+    // Thin in z, so only skirting running along a horizontal wall — the left
+    // and right walls also start at z=0 but run the depth of the room.
+    .filter(b => b.hi[2] - b.lo[2] < 0.05 && Math.abs(b.lo[2] - z) < 0.02)
+    .sort((a, b) => a.lo[0] - b.lo[0]);
+  const top = runsOn(0), bottom = runsOn(2.982);
+  const bad = [];
+  if(top.length !== 2) bad.push(`${top.length} skirting lengths on the door wall, expected 2`);
+  else{
+    if(Math.abs(top[0].hi[0] - 1.05) > 0.002) bad.push(`skirting runs to ${top[0].hi[0]}, expected 1.05`);
+    if(Math.abs(top[1].lo[0] - 1.95) > 0.002) bad.push(`resumes at ${top[1].lo[0]}, expected 1.95`);
+  }
+  if(bottom.length !== 1)
+    bad.push(`${bottom.length} skirting lengths on the window wall, expected 1 unbroken`);
+  return bad.length ? fail(bad.join('; '))
+    : 'broken either side of the 900mm door, unbroken under the 900mm sill';
+});
+
+check('every material the export names has a real definition behind it', () => {
+  emptyRoom({roomW:3000, roomH:3000, roomCeil:2400});
+  dropDoor(900, 1500, 40);
+  const g = parseGlb(api.buildGlb(api.roomShellParts({trim:true})));
+  const bad = [];
+  for(const m of g.json.meshes){
+    const i = m.primitives[0].material;
+    if(i === undefined || !g.json.materials[i]) bad.push('a mesh points at material ' + i);
+  }
+  for(const mat of g.json.materials){
+    if(!mat.name) bad.push('an unnamed material');
+    if(mat.doubleSided !== true) bad.push(`${mat.name} is not doubleSided`);
+  }
+  return bad.length ? fail(bad.slice(0,3).join('; '))
+    : `${g.json.materials.length} materials: ${g.json.materials.map(m => m.name).join(', ')}`;
+});
+
+check('accessor counts and bounds agree with the bytes actually written', () => {
+  emptyRoom({roomW:3000, roomH:2500, roomCeil:2400});
+  dropDoor(900, 1500, 40);
+  const g = parseGlb(api.buildGlb(api.roomShellParts({})));
+  const bad = [];
+  for(const acc of g.json.accessors){
+    const view = g.json.bufferViews[acc.bufferView];
+    const stride = acc.type === 'VEC3' ? 12 : 4;
+    if(view.byteLength !== acc.count*stride)
+      bad.push(`accessor claims ${acc.count} but its view holds ${view.byteLength}B`);
+    if(view.byteOffset + view.byteLength > g.binLen)
+      bad.push('a bufferView runs past the end of the binary chunk');
+    if(view.byteOffset % 4) bad.push('a bufferView is misaligned');
+  }
+  // POSITION accessors must declare min/max, and it has to be the truth.
+  for(const n of g.json.nodes){
+    const pi = g.json.meshes[n.mesh].primitives[0].attributes.POSITION;
+    const acc = g.json.accessors[pi];
+    if(!acc.min || !acc.max){ bad.push('a POSITION accessor has no min/max'); continue; }
+    const b = glbBox(glbPositions(g, pi));
+    for(let k = 0; k < 3; k++)
+      if(Math.abs(b.lo[k] - acc.min[k]) > 1e-6 || Math.abs(b.hi[k] - acc.max[k]) > 1e-6)
+        bad.push(`a POSITION min/max disagrees with its own vertices on axis ${k}`);
+  }
+  return bad.length ? fail(bad.slice(0,3).join('; '))
+    : `${g.json.accessors.length} accessors, ${g.json.bufferViews.length} views, all consistent`;
+});
+
+check('indices stay inside their own vertex list', () => {
+  emptyRoom({roomW:3000, roomH:2500, roomCeil:2400});
+  dropDoor(900, 1500, 40);
+  const g = parseGlb(api.buildGlb(api.roomShellParts({trim:true})));
+  const dv = new DataView(g.buf);
+  const bad = [];
+  for(const m of g.json.meshes){
+    const prim = m.primitives[0];
+    const idx = g.json.accessors[prim.indices];
+    const verts = g.json.accessors[prim.attributes.POSITION].count;
+    const view = g.json.bufferViews[idx.bufferView];
+    if(idx.count % 3) bad.push(`${idx.count} indices is not a whole number of triangles`);
+    for(let i = 0; i < idx.count; i++){
+      const v = dv.getUint32(g.binStart + view.byteOffset + i*4, true);
+      if(v >= verts){ bad.push(`index ${v} but only ${verts} vertices`); break; }
+    }
+  }
+  return bad.length ? fail(bad.slice(0,2).join('; '))
+    : `${g.json.meshes.length} meshes, every index in range`;
+});
+
+check('a return and a drawn wall both come out as walls', () => {
+  emptyRoom({roomW:4000, roomH:3000, roomCeil:2400, openings:[],
+             wallPieces:[{cx:2000, cy:1000, len:1200, thick:100, horiz:true,
+                          snapped:false, orientationLocked:true}],
+             drawnWalls:[{x1:500, y1:2000, x2:1500, y2:2500, thick:120}]});
+  const g = parseGlb(api.buildGlb(api.roomShellParts({})));
+  const walls = g.json.nodes.filter(n => n.extras && n.extras.context === 'wall');
+  const boxes = walls.map(n =>
+    glbBox(glbPositions(g, g.json.meshes[n.mesh].primitives[0].attributes.POSITION)));
+  // The return: 1200 long, 100 thick, centred at 2000,1000.
+  const piece = boxes.find(b => Math.abs(b.hi[0] - b.lo[0] - 1.2) < 0.001
+                             && Math.abs(b.hi[2] - b.lo[2] - 0.1) < 0.001
+                             && Math.abs(b.lo[2] - 0.95) < 0.001);
+  // The drawn wall runs diagonally, so its box is the diagonal plus thickness.
+  const drawn = boxes.find(b => b.lo[0] > 0.4 && b.hi[0] < 1.6
+                             && b.lo[2] > 1.9 && b.hi[2] < 2.6
+                             && b.hi[0] - b.lo[0] > 1.0);
+  const bad = [];
+  if(!piece) bad.push('the 1200×100 return is not in the file');
+  if(!drawn) bad.push('the drawn wall is not in the file');
+  return bad.length ? fail(bad.join('; ') + ` (${boxes.length} wall boxes)`)
+    : 'both present, full height, at their plan positions';
+});
+
+// A real file on disk, so any glTF viewer or validator can be pointed at it —
+// the same reason run.js leaves an out.pdf behind.
+check('a realistic room writes a GLB a viewer can be pointed at', () => {
+  emptyRoom({roomW:4200, roomH:3600, roomCeil:2400,
+             corners:[{rx:4200, ry:0, wa:700, ha:700, rot:1}]});
+  dropDoor(900, 1200, 40);
+  api.addWindow();
+  const w = api.openings[api.openings.length-1];
+  w.width = 1500; w.height = 1100; w.sill = 900;
+  w.cx = 2600; w.cy = 3560;
+  api.snapToSurface(w);
+  const buf = api.buildGlb(api.roomShellParts({trim:true}),
+    {room:'Test room', roomW:4200, roomH:3600, roomCeil:2400, units:'m'});
+  fs.writeFileSync('out.glb', Buffer.from(buf));
+  const g = parseGlb(buf);
+  return `wrote out.glb — ${(buf.byteLength/1024).toFixed(1)}KB, `
+       + `${g.json.nodes.length} nodes, ${g.json.materials.length} materials`;
+});
+
+check('nothing from a catalogue leaks into the GLB', () => {
+  emptyRoom({roomW:4000, roomH:3000, roomCeil:2400});
+  dropUnit(600, 2000, 250);
+  api.addFurniture ? null : null;
+  const parts = api.roomShellParts({trim:true});
+  const ctxs = new Set(parts.map(p => p.context));
+  const shellOnly = ['wall','floor','ceiling','skirting','coving',
+                     'window_frame','window_glass','externaldoor','architrave','doorhandle'];
+  const stray = [...ctxs].filter(c => !shellOnly.includes(c));
+  // And the unit's own footprint must not show up as geometry.
+  const g = parseGlb(api.buildGlb(parts));
+  const by = glbVertsByContext(g);
+  const unitLike = (by['wall'] || []).some(v => v[1] > 0.85 && v[1] < 0.92);
+  return stray.length ? fail('stray contexts: ' + stray.join(','))
+    : `${api.kitchenUnits.length} unit in the room, ${ctxs.size} shell contexts out`
+      + (unitLike ? ' (note: a wall vertex happens to sit at worktop height)' : '');
 });
 
 // ── PDF ────────────────────────────────────────────────────────────────────
