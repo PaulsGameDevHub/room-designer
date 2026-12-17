@@ -276,7 +276,46 @@ Enter optional rates to get an indicative cost.
   A second page carries the schedule.
 - **PNG** — the current view at 2× resolution, rendered by the same code that draws the
   screen, so it cannot disagree with what you see.
+- **GLB** — the room shell as 3D geometry, for ArtiCAD. See below.
 - **`.room.json`** — the full model. Files saved by earlier versions still load.
+
+### GLB export for ArtiCAD
+
+Measure a room on site, then hand the shell to ArtiCAD instead of keying it in again.
+The **GLB** button writes a binary glTF of the room itself — walls, angled corners,
+returns, drawn walls, the floor and ceiling, and the openings cut through them.
+Nothing from a catalogue goes out: no kitchen units, no furniture, no fittings.
+
+The file is written to match the glTF ArtiCAD exports, because that is the only
+documentation of the format there is — their own output was read byte for byte and
+the conventions copied:
+
+| | |
+| --- | --- |
+| Units | metres, so a 2960mm wall is `2.96` |
+| Axes | Y up; plan *x* stays *x*, plan *y* becomes *z* |
+| Origin | the inside face of the top-left corner, floor at `y = 0` |
+| Transforms | none — every mesh is baked into world space |
+| Shading | flat, `doubleSided`, one material per context |
+
+What makes it more than a mesh dump is `extras.context` on every node. ArtiCAD tags
+its own nodes that way, and this export reuses the same vocabulary rather than
+inventing names: `wall`, `floor`, `ceiling`, `window_frame`, `window_glass`,
+`skirting`, `coving`. Walls are split around every opening exactly as ArtiCAD splits
+them — a jamb each side of a door, a spandrel under a window, a head over it — so an
+importer sees openings rather than holes.
+
+Doors come out as the opening only, with no leaf, so ArtiCAD can hang its own.
+Windows get a frame and a pane, which is what makes an opening read as a window
+rather than as a doorway.
+
+The **trim** box next to the button adds 100mm skirting and 75mm coving. It is off by
+default, since neither is a measurement. Skirting stops either side of a doorway and
+runs on under a window sill.
+
+Whether ArtiCAD accepts the file is a separate question from whether the file is
+correct — the geometry is verified against the room model by the test suite, but the
+import itself has to be tried.
 
 **Autosave** — the current room is written to `localStorage` so closing the tab does
 not lose it. On opening, if there was anything there, it is restored and a prompt
@@ -356,6 +395,13 @@ Three stages, no dependencies:
   note. This distinction matters: the harness originally treated any non-`false` return
   as a pass, so several tests that returned a description of what had gone wrong were
   reported green. If you add a test, every negative branch must go through `fail()`.
+
+  The GLB tests parse the `.glb` back out of its own `ArrayBuffer` — chunk alignment,
+  accessor counts against the bytes actually written, indices against their vertex
+  lists, and the wall coordinates against the room model — rather than inspecting the
+  parts list, so a bug in the binary writer cannot hide behind a correct-looking
+  intermediate. `out.glb` is left behind for pointing a glTF viewer at, the same way
+  `out.pdf` is.
 - **`pdfcheck.js`** — parses the generated PDF's content streams and confirms every
   coordinate lands inside the page box.
 

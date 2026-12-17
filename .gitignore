@@ -12,3 +12,6 @@ desktop.ini
 
 # Written by test/run.js so a real PDF reader can be pointed at the output
 out.pdf
+
+# Written by test/run.js so a glTF viewer can be pointed at the output
+out.glb
