@@ -276,15 +276,21 @@ Enter optional rates to get an indicative cost.
   A second page carries the schedule.
 - **PNG** — the current view at 2× resolution, rendered by the same code that draws the
   screen, so it cannot disagree with what you see.
-- **GLB** — the room shell as 3D geometry, for ArtiCAD. See below.
+- **GLB** / **GLTF** — the room shell as 3D geometry, for ArtiCAD. See below.
 - **`.room.json`** — the full model. Files saved by earlier versions still load.
 
-### GLB export for ArtiCAD
+### GLB and GLTF export for ArtiCAD
 
 Measure a room on site, then hand the shell to ArtiCAD instead of keying it in again.
 The **GLB** button writes a binary glTF of the room itself — walls, angled corners,
 returns, drawn walls, the floor and ceiling, and the openings cut through them.
 Nothing from a catalogue goes out: no kitchen units, no furniture, no fittings.
+
+Two buttons, one format. **GLB** is the binary container: the document and the mesh
+data packed into a single file. **GLTF** is the same document as plain text with the
+mesh data embedded in it as base64 — still one file, about a third larger, and
+openable in a text editor. Nothing is written alongside either one, so there is no
+`.bin` to lose. The tests assert the two carry byte-identical geometry.
 
 The file is written to match the glTF ArtiCAD exports, because that is the only
 documentation of the format there is — their own output was read byte for byte and
@@ -326,6 +332,16 @@ stored session so it cannot reappear. Escape keeps the work.
 Storage is per address, so the hosted copy and a local `file://` copy remember
 separate sessions. Use Save for anything you want to keep properly — autosave is a
 safety net, not a filing system.
+
+### Angled corners
+
+The angled face is dimensioned on the plan whether or not the corner is selected,
+and clicking that figure lets you type a new one — both legs scale together, so the
+splay keeps the angle it was set out at and only its size changes. It stops when the
+first leg reaches a room wall and says so.
+
+The walls either side report what is left of them. A 500mm splay in a 3000mm wall
+leaves 2500mm, and that is the figure shown, on screen and on the printed plan.
 
 ## Keyboard
 

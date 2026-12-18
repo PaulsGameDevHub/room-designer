@@ -171,7 +171,8 @@ const exposed = `
   ptInOpening, openingBB, inwardFromRoomWall, heightsClash,
   clearPin, pinFromBB, pinAlong, canPin, canLock, applyPinBox, applyPinWp,
   applyBoxGap, setOpeningWidth, boxRoomFromPin, clampNote, applyWpDim,
-  buildGlb, roomShellParts, wallRuns, roomFloorPoly, glbFaces,
+  buildGlb, buildGltf, buildGltfDoc, bytesToBase64,
+  roomShellParts, wallRuns, roomFloorPoly, glbFaces,
   GLB_CONTEXTS, GLB_MATERIALS, runAlong, runPerp,
   get fittings(){return fittings}, addFitting, snapToSurface, fittingCorners,
   ptInFitting, fittingBB, drawFittings, FITTING_SPECS, pointInPoly,
@@ -4059,6 +4060,119 @@ check('autosave writes and restores', () => {
     : `restored a ${api.roomW}×${api.roomH}mm room with ${api.kitchenUnits.length} unit`;
 });
 
+// ── Wall dimensions around an angled corner ───────────────────────────────
+
+// A splay in each corner of a 3000x2000 room. Whichever wall it eats into
+// must report the wall that is LEFT, never the leg the splay took.
+check('a splay in any corner leaves the right wall length on every wall', () => {
+  const W = 3000, H = 2000, A = 500;
+  const cases = [
+    ['top-left',     {rx:0, ry:0, wa:A, ha:A, rot:0}, ['top', 'left']],
+    ['top-right',    {rx:W, ry:0, wa:A, ha:A, rot:1}, ['top', 'right']],
+    ['bottom-right', {rx:W, ry:H, wa:A, ha:A, rot:2}, ['bottom', 'right']],
+    ['bottom-left',  {rx:0, ry:H, wa:A, ha:A, rot:3}, ['bottom', 'left']],
+  ];
+  const bad = [];
+  for(const [name, c, touched] of cases){
+    emptyRoom({roomW:W, roomH:H, corners:[Object.assign({snapped:true}, c)]});
+    for(const id of ['top', 'bottom', 'left', 'right']){
+      const {segs} = api.wallChain(id);
+      const full = (id === 'top' || id === 'bottom') ? W : H;
+      const want = touched.includes(id) ? full - A : full;
+      const got = Math.round(segs.reduce((s, g) => s + (g.mmB - g.mmA), 0));
+      if(got !== want) bad.push(`${name}/${id} reads ${got}, should be ${want}`);
+    }
+  }
+  return bad.length ? fail(bad.join('; '))
+    : 'all 16 wall readings correct across the four corner positions';
+});
+
+check('the splay\u2019s own leg is never printed as a wall', () => {
+  // The specific symptom: the overall width, a bare 500, and no wall figure.
+  emptyRoom({roomW:3000, roomH:2000,
+             corners:[{rx:3000, ry:0, wa:500, ha:500, rot:1, snapped:true}]});
+  const {segs} = api.wallChain('top');
+  const lens = segs.map(s => Math.round(s.mmB - s.mmA));
+  if(lens.includes(500) && !lens.includes(2500))
+    return fail(`top wall reads ${lens.join('+')} — that is the splay leg, not the wall`);
+  return lens.join('+') === '2500' ? 'top wall reads 2500, the wall that is actually there'
+    : fail('top wall reads ' + lens.join('+') + ', expected 2500');
+});
+
+check('two splays on one wall both come off it', () => {
+  emptyRoom({roomW:4000, roomH:2000, corners:[
+    {rx:0,    ry:0, wa:400, ha:400, rot:0, snapped:true},
+    {rx:4000, ry:0, wa:600, ha:600, rot:1, snapped:true},
+  ]});
+  const {segs} = api.wallChain('top');
+  const total = Math.round(segs.reduce((s, g) => s + (g.mmB - g.mmA), 0));
+  return total === 3000 ? 'top wall reads 3000 between a 400 and a 600 splay'
+    : fail(`top wall totals ${total}, expected 4000-400-600 = 3000`);
+});
+
+check('the printed plan carries the wall figure a splay leaves behind', () => {
+  // The PDF used to drop any wall whose chain had a single segment, so a wall
+  // cut short by a splay printed the overall width and nothing else — exactly
+  // the arithmetic this was meant to save.
+  emptyRoom({roomW:3000, roomH:2000,
+             corners:[{rx:3000, ry:0, wa:600, ha:800, rot:1, snapped:true}]});
+  const page = api.planPage(50);
+  const text = JSON.stringify(page);
+  const bad = [];
+  if(!/2\.4m/.test(text)) bad.push('the 2.4m top wall is not on the page');
+  if(!/1\.2m/.test(text)) bad.push('the 1.2m right wall is not on the page');
+  if(!/3m/.test(text))   bad.push('the overall 3m width is missing');
+  return bad.length ? fail(bad.join('; '))
+    : 'overall 3m plus the 2.4m and 1.2m walls the splay leaves';
+});
+
+check('the angled wall is dimensioned without having to select it', () => {
+  emptyRoom({roomW:3000, roomH:2000,
+             corners:[{rx:0, ry:0, wa:600, ha:800, rot:0, snapped:true}]});
+  api.selectedItem = null;
+  api.draw();
+  const hit = api.dimHitAreas.find(h => h.tag && h.tag.type === 'corner-face');
+  if(!hit) return fail('nothing dimensions the angled face when it is not selected');
+  // 600/800/1000 triangle, so the face is exactly 1000 — which fmtD prints as
+  // "1m", since it switches to metres at a thousand.
+  if(!textLog.includes('1m'))
+    return fail('a hit area exists but no 1m label was drawn: ' + textLog.slice(-8).join(' '));
+  // And the rest of the chain should read correctly around it: the top wall is
+  // 3000-600 and the left is 2000-800.
+  const missing = ['2.4m', '1.2m'].filter(t => !textLog.includes(t));
+  return missing.length
+    ? fail('face is dimensioned but the walls read wrong, missing ' + missing.join(' and '))
+    : 'face 1m, top wall 2.4m, left wall 1.2m, none of it selected';
+});
+
+check('typing the angled wall length scales both legs and keeps the angle', () => {
+  emptyRoom({roomW:3000, roomH:2000,
+             corners:[{rx:0, ry:0, wa:600, ha:800, rot:0, snapped:true}]});
+  const c = api.corners[0];
+  const before = c.wa/c.ha;
+  typeDim(c, t => t.type === 'corner-face', 2000);
+  const face = Math.hypot(c.wa, c.ha);
+  const bad = [];
+  if(Math.abs(face - 2000) > 1) bad.push(`face came out ${Math.round(face)}, expected 2000`);
+  if(Math.abs(c.wa/c.ha - before) > 1e-6) bad.push('the angle changed');
+  if(!c.locked) bad.push('typing a value did not lock the corner');
+  return bad.length ? fail(bad.join('; '))
+    : `600x800 became ${Math.round(c.wa)}x${Math.round(c.ha)}, face 2000, same angle`;
+});
+
+check('an angled wall cannot be typed bigger than the room', () => {
+  emptyRoom({roomW:3000, roomH:2000,
+             corners:[{rx:0, ry:0, wa:600, ha:800, rot:0, snapped:true}]});
+  const c = api.corners[0];
+  const msg = typeDim(c, t => t.type === 'corner-face', 99000);
+  const bad = [];
+  if(c.wa > 3000 + 1) bad.push(`leg A ran to ${Math.round(c.wa)}, past the 3000 room`);
+  if(c.ha > 2000 + 1) bad.push(`leg B ran to ${Math.round(c.ha)}, past the 2000 room`);
+  if(!/limited/i.test(msg || '')) bad.push('no limit message: ' + msg);
+  return bad.length ? fail(bad.join('; '))
+    : `stopped at ${Math.round(c.wa)}x${Math.round(c.ha)} and said so`;
+});
+
 // ── GLB export for ArtiCAD ────────────────────────────────────────────────
 //
 // Everything here parses our own .glb back out of the ArrayBuffer rather than
@@ -4415,6 +4529,114 @@ check('a return and a drawn wall both come out as walls', () => {
     : 'both present, full height, at their plan positions';
 });
 
+// ── The .gltf wrapper ─────────────────────────────────────────────────────
+//
+// The same document, as text, with the buffer embedded. The geometry must be
+// identical to the .glb's — that is the whole claim being made.
+
+// Decode a .gltf back into the same shape parseGlb returns, so both formats
+// can be checked by exactly the same assertions.
+function parseGltf(text){
+  const json = JSON.parse(text);
+  const uri = json.buffers[0].uri || '';
+  const b64 = uri.slice(uri.indexOf(',') + 1);
+  const bytes = Buffer.from(b64, 'base64');
+  // Re-wrap so glbPositions can read it with the same binStart arithmetic.
+  const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  return {json, buf, binStart:0, binLen:bytes.byteLength};
+}
+
+function roomForBothFormats(){
+  emptyRoom({roomW:4200, roomH:3600, roomCeil:2400,
+             corners:[{rx:4200, ry:0, wa:700, ha:700, rot:1, snapped:true}]});
+  dropDoor(900, 1200, 40);
+  api.addWindow();
+  const w = api.openings[api.openings.length-1];
+  w.width = 1500; w.height = 1100; w.sill = 900; w.cx = 2600; w.cy = 3560;
+  api.snapToSurface(w);
+  return api.roomShellParts({trim:true});
+}
+
+check('the GLTF is valid JSON that declares itself the same way', () => {
+  const text = api.buildGltf(roomForBothFormats(), {room:'T', units:'m'});
+  let json;
+  try{ json = JSON.parse(text); }
+  catch(e){ return fail('not parseable JSON: ' + e.message); }
+  const bad = [];
+  if(json.asset.version !== '2.0') bad.push('asset.version ' + json.asset.version);
+  if(!json.asset.extras || json.asset.extras.exportVersion !== 1)
+    bad.push('missing extras.exportVersion');
+  if(!/Room Designer/.test(json.asset.generator || '')) bad.push('generator');
+  if(json.buffers.length !== 1) bad.push(json.buffers.length + ' buffers, expected 1');
+  return bad.length ? fail(bad.join('; '))
+    : `${(text.length/1024).toFixed(0)}KB of text, ${json.nodes.length} nodes`;
+});
+
+check('the GLTF is self-contained — no .bin left to go missing', () => {
+  const json = JSON.parse(api.buildGltf(roomForBothFormats(), null));
+  const bad = [];
+  const uri = json.buffers[0].uri;
+  if(!uri) bad.push('the buffer has no uri at all, so it points at nothing');
+  else if(!/^data:/.test(uri)) bad.push(`the buffer points outside the file: "${uri.slice(0,40)}"`);
+  // Nothing else may reference an external file either.
+  for(const img of json.images || [])
+    if(img.uri && !/^data:/.test(img.uri)) bad.push('an image points at ' + img.uri);
+  return bad.length ? fail(bad.join('; '))
+    : 'one file, buffer embedded as a data URI';
+});
+
+check('the embedded buffer decodes to exactly the GLB\u2019s binary chunk', () => {
+  const parts = roomForBothFormats();
+  const glb = parseGlb(api.buildGlb(parts, null));
+  const gltf = parseGltf(api.buildGltf(parts, null));
+  if(gltf.binLen !== glb.binLen)
+    return fail(`gltf buffer is ${gltf.binLen}B, glb chunk is ${glb.binLen}B`);
+  const a = new Uint8Array(glb.buf, glb.binStart, glb.binLen);
+  const b = new Uint8Array(gltf.buf, 0, gltf.binLen);
+  for(let i = 0; i < a.length; i++)
+    if(a[i] !== b[i]) return fail(`the two buffers differ at byte ${i}`);
+  return `${a.length} bytes, byte for byte identical`;
+});
+
+check('both formats put every vertex in the same place', () => {
+  const parts = roomForBothFormats();
+  const glb = parseGlb(api.buildGlb(parts, null));
+  const gltf = parseGltf(api.buildGltf(parts, null));
+  const byCtx = g => {
+    const out = {};
+    g.json.nodes.forEach(n => {
+      const c = n.extras.context;
+      const b = glbBox(glbPositions(g, g.json.meshes[n.mesh].primitives[0].attributes.POSITION));
+      (out[c] = out[c] || []).push(b.lo.concat(b.hi).map(v => v.toFixed(6)).join(','));
+    });
+    return out;
+  };
+  const A = byCtx(glb), B = byCtx(gltf);
+  const bad = [];
+  const keys = new Set([...Object.keys(A), ...Object.keys(B)]);
+  for(const k of keys){
+    if(!A[k] || !B[k]){ bad.push(`context ${k} is in only one of the two`); continue; }
+    if(A[k].join('|') !== B[k].join('|')) bad.push(`${k} boxes differ`);
+  }
+  return bad.length ? fail(bad.join('; '))
+    : `${keys.size} contexts, every box identical across both files`;
+});
+
+check('base64 survives a buffer big enough to break a naive encoder', () => {
+  // String.fromCharCode.apply on a whole room at once exceeds the argument
+  // limit, which is why bytesToBase64 works in chunks. 200KB proves the chunking.
+  const big = new Uint8Array(200000);
+  for(let i = 0; i < big.length; i++) big[i] = (i*31 + 7) & 0xff;
+  let b64;
+  try{ b64 = api.bytesToBase64(big); }
+  catch(e){ return fail('threw on a 200KB buffer: ' + e.message); }
+  const back = Buffer.from(b64, 'base64');
+  if(back.length !== big.length) return fail(`${back.length}B back from ${big.length}B in`);
+  for(let i = 0; i < big.length; i++)
+    if(back[i] !== big[i]) return fail('byte ' + i + ' came back wrong');
+  return '200KB round-tripped intact';
+});
+
 // A real file on disk, so any glTF viewer or validator can be pointed at it —
 // the same reason run.js leaves an out.pdf behind.
 check('a realistic room writes a GLB a viewer can be pointed at', () => {
@@ -4429,8 +4651,12 @@ check('a realistic room writes a GLB a viewer can be pointed at', () => {
   const buf = api.buildGlb(api.roomShellParts({trim:true}),
     {room:'Test room', roomW:4200, roomH:3600, roomCeil:2400, units:'m'});
   fs.writeFileSync('out.glb', Buffer.from(buf));
+  const text = api.buildGltf(api.roomShellParts({trim:true}),
+    {room:'Test room', roomW:4200, roomH:3600, roomCeil:2400, units:'m'});
+  fs.writeFileSync('out.gltf', text);
   const g = parseGlb(buf);
-  return `wrote out.glb — ${(buf.byteLength/1024).toFixed(1)}KB, `
+  return `wrote out.glb (${(buf.byteLength/1024).toFixed(1)}KB) and `
+       + `out.gltf (${(text.length/1024).toFixed(1)}KB) — `
        + `${g.json.nodes.length} nodes, ${g.json.materials.length} materials`;
 });
 
