@@ -278,7 +278,7 @@ const STORE_KEY = 'roomdesigner.autosave.v16';
 // Shown bottom-right so you can tell at a glance which build you are looking at,
 // rather than guessing whether a refresh picked up a new deploy. The line below
 // is rewritten by tools/stamp.js — do not edit it by hand.
-const BUILD = 'v16 · 2026-12-17 19:08';   /*BUILD_STAMP*/
+const BUILD = 'v16 · 2026-12-18 17:40';   /*BUILD_STAMP*/
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Optional features — flip a value here, nothing else, to turn one on or off
@@ -1895,6 +1895,9 @@ function openDim(tag, cx, cy){
     const gaps = cornerGapDims(tag.corner);
     lbl.textContent = tag.axis === 'h' ? 'Gap from leg A to next wall' : 'Gap from leg B to next wall';
     inp.value = fmtE((tag.axis === 'h' ? gaps.h : gaps.v).val);
+  }else if(tag.type === 'corner-face'){
+    lbl.textContent = 'Angled wall length';
+    inp.value = fmtE(Math.round(Math.hypot(tag.corner.wa, tag.corner.ha)));
   }else if(tag.type === 'box-gap'){
     const b = tag.box;
     const {gapLo, gapHi} = boxNearestObjects(b, boxBB(b));
@@ -2205,6 +2208,18 @@ function confirmDim(){
     // locks it without pinning an edge there is no sensible way to hold.
     applyCornerGap(tag.corner, tag.axis, val);
     lockTyped(tag.corner);
+  }else if(tag.type === 'corner-face'){
+    // Typing the face length scales both legs together, so the splay keeps the
+    // angle it was set out at and only its size changes. The limit is whichever
+    // leg reaches a room wall first.
+    const c = tag.corner;
+    const cur = Math.hypot(c.wa, c.ha) || 1;
+    const room = Math.min(roomW/(c.wa/cur || 1), roomH/(c.ha/cur || 1));
+    const want = clampNote(val, 50, room, `Angled wall limited to ${fmtD(Math.round(room))}`);
+    const k = want/cur;
+    c.wa = Math.max(50, c.wa*k);
+    c.ha = Math.max(50, c.ha*k);
+    lockTyped(c);
   }else if(tag.type === 'hyp-span'){
     const it = tag.item;
     const hyp = it.snapHypLen || (hypOf(it.snapCorner) || {}).len;
@@ -2608,21 +2623,21 @@ function drawCorners(){
     ctx.moveTo(cp[0].x,cp[0].y); ctx.lineTo(cp[2].x,cp[2].y);
     ctx.stroke(); ctx.setLineDash([]);
 
-    if(isSel && !isDrag){
-      // Diagonal length, drawn along the hypotenuse
-      const lbl = fmtD(Math.round(Math.hypot(c.wa, c.ha)));
-      const mx = (cp[1].x+cp[2].x)/2, my = (cp[1].y+cp[2].y)/2;
-      ctx.save();
-      ctx.translate(mx, my);
-      ctx.rotate(Math.atan2(cp[2].y-cp[1].y, cp[2].x-cp[1].x));
-      ctx.font = '10px var(--font)';
-      const tw = ctx.measureText(lbl).width, bw = tw+8, bh = 22;
-      ctx.fillStyle = 'rgba(24,24,24,0.85)';
-      ctx.beginPath(); ctx.roundRect(-bw/2, -bh/2, bw, bh, 3); ctx.fill();
-      ctx.fillStyle = '#9999aa'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillText(lbl, 0, 0);
-      ctx.restore();
+    // The angled face itself, dimensioned like any other wall and drawn
+    // whether or not the corner is picked. It is the length you cut, and it
+    // used to appear only as a label while the corner happened to be selected,
+    // so a plan — on screen or printed — never showed it.
+    if(c.wa && c.ha && !isDrag && $('show-dims').checked){
+      const ang = Math.atan2(cp[2].y-cp[1].y, cp[2].x-cp[1].x);
+      const px = -Math.sin(ang), py = Math.cos(ang);     // drawDimLine's +1 side
+      const vx = (cp[1].x+cp[2].x)/2 - cp[0].x, vy = (cp[1].y+cp[2].y)/2 - cp[0].y;
+      const side = (px*vx + py*vy) > 0 ? -1 : 1;         // away from the room
+      drawDimLine(cp[1].x, cp[1].y, cp[2].x, cp[2].y,
+                  fmtD(Math.round(Math.hypot(c.wa, c.ha))), side,
+                  {type:'corner-face', corner:c}, isSel);
+    }
 
+    if(isSel && !isDrag){
       const gaps = cornerGapDims(c);
       if(gaps){
         const a1 = toC(gaps.h.fromX, gaps.h.wallY), b1 = toC(gaps.h.toX, gaps.h.wallY);
@@ -6637,10 +6652,15 @@ function wallChain(wallId){
     const geo = cornerGeometry(c), p0 = geo[0];
     const legX = Math.abs(geo[1].x-p0.x), legY = Math.abs(geo[2].y-p0.y);
     const rot = c.rot;
-    if(wallId === 'top'    && p0.y <= WALL_T+1) splits.push({mm:(rot===0||rot===3) ? legX : roomW-legX, skip:true});
-    if(wallId === 'bottom' && p0.y >= roomH-WALL_T-1) splits.push({mm:(rot===3||rot===2) ? roomW-legX : legX, skip:true});
-    if(wallId === 'left'   && p0.x <= WALL_T+1) splits.push({mm:(rot===0||rot===1) ? legY : roomH-legY, skip:true});
-    if(wallId === 'right'  && p0.x >= roomW-WALL_T-1) splits.push({mm:(rot===1||rot===2) ? legY : roomH-legY, skip:true});
+    // A splay eats one end of the wall. `eats` says which end, so the segment
+    // the splay occupies is the one dropped: dropping the other end instead
+    // printed the splay's own leg and left the wall itself undimensioned.
+    const cut = (atLow, len) => splits.push({mm: atLow ? len : (def.axis === 'h' ? roomW : roomH) - len,
+                                             eats: atLow ? 'lo' : 'hi'});
+    if(wallId === 'top'    && p0.y <= WALL_T+1)       cut(rot===0||rot===3, legX);
+    if(wallId === 'bottom' && p0.y >= roomH-WALL_T-1) cut(!(rot===3||rot===2), legX);
+    if(wallId === 'left'   && p0.x <= WALL_T+1)       cut(rot===0||rot===1, legY);
+    if(wallId === 'right'  && p0.x >= roomW-WALL_T-1) cut(rot===1||rot===2, legY);
   }
   for(const wp of wallPieces){
     // An angled piece is not flush with any room wall, so it splits none.
@@ -6666,7 +6686,8 @@ function wallChain(wallId){
   const segs = [];
   for(let i=0; i<pts.length-1; i++){
     const mmA = pts[i].mm, mmB = pts[i+1].mm;
-    if(mmB-mmA < 5 || pts[i+1].skip) continue;
+    if(mmB-mmA < 5) continue;
+    if(pts[i+1].eats === 'lo' || pts[i].eats === 'hi') continue;   // the splay's own leg
     segs.push({mmA, mmB, isGap:!!(pts[i].gap && pts[i+1].gap)});
   }
   return {segs, axis:def.axis, coord, roomLen};
@@ -7173,15 +7194,20 @@ function pdfWallChains(g, X, Y, k){
   const wt = WALL_T*k, off = 14;
   g.lw(0.4);
   const walls = [
-    {id:'top',    place:mm => ({x:X(mm), y:Y(0)+wt+off}),      axis:'h'},
+    {id:'top',    place:mm => ({x:X(mm), y:Y(0)+wt+off}),      axis:'h', overall:true},
     {id:'bottom', place:mm => ({x:X(mm), y:Y(roomH)-wt-off}),  axis:'h'},
-    {id:'left',   place:mm => ({x:X(0)-wt-off, y:Y(mm)}),      axis:'v'},
+    {id:'left',   place:mm => ({x:X(0)-wt-off, y:Y(mm)}),      axis:'v', overall:true},
     {id:'right',  place:mm => ({x:X(roomW)+wt+off, y:Y(mm)}),  axis:'v'},
   ];
   for(const w of walls){
     const {segs} = wallChain(w.id);
-    if(segs.length <= 1) continue;
     for(const s of segs){
+      // Same rule the screen uses: drop a segment only when it spans the whole
+      // wall and the overall dimension already states it. Dropping every
+      // single-segment wall instead meant a wall cut short by a splay — one
+      // segment, but not the full width — printed no figure at all.
+      const wallLen = w.axis === 'h' ? roomW : roomH;
+      if(w.overall && s.mmA <= 0.5 && s.mmB >= wallLen - 0.5) continue;
       const a = w.place(s.mmA), b = w.place(s.mmB);
       g.ink(INK.dim).fill(INK.dim);
       if(s.isGap){

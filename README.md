@@ -333,6 +333,16 @@ Storage is per address, so the hosted copy and a local `file://` copy remember
 separate sessions. Use Save for anything you want to keep properly — autosave is a
 safety net, not a filing system.
 
+### Angled corners
+
+The angled face is dimensioned on the plan whether or not the corner is selected,
+and clicking that figure lets you type a new one — both legs scale together, so the
+splay keeps the angle it was set out at and only its size changes. It stops when the
+first leg reaches a room wall and says so.
+
+The walls either side report what is left of them. A 500mm splay in a 3000mm wall
+leaves 2500mm, and that is the figure shown, on screen and on the printed plan.
+
 ## Keyboard
 
 | Key | Action |
