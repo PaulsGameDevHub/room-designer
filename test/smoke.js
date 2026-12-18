@@ -171,7 +171,8 @@ const exposed = `
   ptInOpening, openingBB, inwardFromRoomWall, heightsClash,
   clearPin, pinFromBB, pinAlong, canPin, canLock, applyPinBox, applyPinWp,
   applyBoxGap, setOpeningWidth, boxRoomFromPin, clampNote, applyWpDim,
-  buildGlb, roomShellParts, wallRuns, roomFloorPoly, glbFaces,
+  buildGlb, buildGltf, buildGltfDoc, bytesToBase64,
+  roomShellParts, wallRuns, roomFloorPoly, glbFaces,
   GLB_CONTEXTS, GLB_MATERIALS, runAlong, runPerp,
   get fittings(){return fittings}, addFitting, snapToSurface, fittingCorners,
   ptInFitting, fittingBB, drawFittings, FITTING_SPECS, pointInPoly,
@@ -4415,6 +4416,114 @@ check('a return and a drawn wall both come out as walls', () => {
     : 'both present, full height, at their plan positions';
 });
 
+// ── The .gltf wrapper ─────────────────────────────────────────────────────
+//
+// The same document, as text, with the buffer embedded. The geometry must be
+// identical to the .glb's — that is the whole claim being made.
+
+// Decode a .gltf back into the same shape parseGlb returns, so both formats
+// can be checked by exactly the same assertions.
+function parseGltf(text){
+  const json = JSON.parse(text);
+  const uri = json.buffers[0].uri || '';
+  const b64 = uri.slice(uri.indexOf(',') + 1);
+  const bytes = Buffer.from(b64, 'base64');
+  // Re-wrap so glbPositions can read it with the same binStart arithmetic.
+  const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  return {json, buf, binStart:0, binLen:bytes.byteLength};
+}
+
+function roomForBothFormats(){
+  emptyRoom({roomW:4200, roomH:3600, roomCeil:2400,
+             corners:[{rx:4200, ry:0, wa:700, ha:700, rot:1, snapped:true}]});
+  dropDoor(900, 1200, 40);
+  api.addWindow();
+  const w = api.openings[api.openings.length-1];
+  w.width = 1500; w.height = 1100; w.sill = 900; w.cx = 2600; w.cy = 3560;
+  api.snapToSurface(w);
+  return api.roomShellParts({trim:true});
+}
+
+check('the GLTF is valid JSON that declares itself the same way', () => {
+  const text = api.buildGltf(roomForBothFormats(), {room:'T', units:'m'});
+  let json;
+  try{ json = JSON.parse(text); }
+  catch(e){ return fail('not parseable JSON: ' + e.message); }
+  const bad = [];
+  if(json.asset.version !== '2.0') bad.push('asset.version ' + json.asset.version);
+  if(!json.asset.extras || json.asset.extras.exportVersion !== 1)
+    bad.push('missing extras.exportVersion');
+  if(!/Room Designer/.test(json.asset.generator || '')) bad.push('generator');
+  if(json.buffers.length !== 1) bad.push(json.buffers.length + ' buffers, expected 1');
+  return bad.length ? fail(bad.join('; '))
+    : `${(text.length/1024).toFixed(0)}KB of text, ${json.nodes.length} nodes`;
+});
+
+check('the GLTF is self-contained — no .bin left to go missing', () => {
+  const json = JSON.parse(api.buildGltf(roomForBothFormats(), null));
+  const bad = [];
+  const uri = json.buffers[0].uri;
+  if(!uri) bad.push('the buffer has no uri at all, so it points at nothing');
+  else if(!/^data:/.test(uri)) bad.push(`the buffer points outside the file: "${uri.slice(0,40)}"`);
+  // Nothing else may reference an external file either.
+  for(const img of json.images || [])
+    if(img.uri && !/^data:/.test(img.uri)) bad.push('an image points at ' + img.uri);
+  return bad.length ? fail(bad.join('; '))
+    : 'one file, buffer embedded as a data URI';
+});
+
+check('the embedded buffer decodes to exactly the GLB\u2019s binary chunk', () => {
+  const parts = roomForBothFormats();
+  const glb = parseGlb(api.buildGlb(parts, null));
+  const gltf = parseGltf(api.buildGltf(parts, null));
+  if(gltf.binLen !== glb.binLen)
+    return fail(`gltf buffer is ${gltf.binLen}B, glb chunk is ${glb.binLen}B`);
+  const a = new Uint8Array(glb.buf, glb.binStart, glb.binLen);
+  const b = new Uint8Array(gltf.buf, 0, gltf.binLen);
+  for(let i = 0; i < a.length; i++)
+    if(a[i] !== b[i]) return fail(`the two buffers differ at byte ${i}`);
+  return `${a.length} bytes, byte for byte identical`;
+});
+
+check('both formats put every vertex in the same place', () => {
+  const parts = roomForBothFormats();
+  const glb = parseGlb(api.buildGlb(parts, null));
+  const gltf = parseGltf(api.buildGltf(parts, null));
+  const byCtx = g => {
+    const out = {};
+    g.json.nodes.forEach(n => {
+      const c = n.extras.context;
+      const b = glbBox(glbPositions(g, g.json.meshes[n.mesh].primitives[0].attributes.POSITION));
+      (out[c] = out[c] || []).push(b.lo.concat(b.hi).map(v => v.toFixed(6)).join(','));
+    });
+    return out;
+  };
+  const A = byCtx(glb), B = byCtx(gltf);
+  const bad = [];
+  const keys = new Set([...Object.keys(A), ...Object.keys(B)]);
+  for(const k of keys){
+    if(!A[k] || !B[k]){ bad.push(`context ${k} is in only one of the two`); continue; }
+    if(A[k].join('|') !== B[k].join('|')) bad.push(`${k} boxes differ`);
+  }
+  return bad.length ? fail(bad.join('; '))
+    : `${keys.size} contexts, every box identical across both files`;
+});
+
+check('base64 survives a buffer big enough to break a naive encoder', () => {
+  // String.fromCharCode.apply on a whole room at once exceeds the argument
+  // limit, which is why bytesToBase64 works in chunks. 200KB proves the chunking.
+  const big = new Uint8Array(200000);
+  for(let i = 0; i < big.length; i++) big[i] = (i*31 + 7) & 0xff;
+  let b64;
+  try{ b64 = api.bytesToBase64(big); }
+  catch(e){ return fail('threw on a 200KB buffer: ' + e.message); }
+  const back = Buffer.from(b64, 'base64');
+  if(back.length !== big.length) return fail(`${back.length}B back from ${big.length}B in`);
+  for(let i = 0; i < big.length; i++)
+    if(back[i] !== big[i]) return fail('byte ' + i + ' came back wrong');
+  return '200KB round-tripped intact';
+});
+
 // A real file on disk, so any glTF viewer or validator can be pointed at it —
 // the same reason run.js leaves an out.pdf behind.
 check('a realistic room writes a GLB a viewer can be pointed at', () => {
@@ -4429,8 +4538,12 @@ check('a realistic room writes a GLB a viewer can be pointed at', () => {
   const buf = api.buildGlb(api.roomShellParts({trim:true}),
     {room:'Test room', roomW:4200, roomH:3600, roomCeil:2400, units:'m'});
   fs.writeFileSync('out.glb', Buffer.from(buf));
+  const text = api.buildGltf(api.roomShellParts({trim:true}),
+    {room:'Test room', roomW:4200, roomH:3600, roomCeil:2400, units:'m'});
+  fs.writeFileSync('out.gltf', text);
   const g = parseGlb(buf);
-  return `wrote out.glb — ${(buf.byteLength/1024).toFixed(1)}KB, `
+  return `wrote out.glb (${(buf.byteLength/1024).toFixed(1)}KB) and `
+       + `out.gltf (${(text.length/1024).toFixed(1)}KB) — `
        + `${g.json.nodes.length} nodes, ${g.json.materials.length} materials`;
 });
 

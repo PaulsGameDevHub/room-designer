@@ -127,7 +127,8 @@ table.sched tr.total td{font-weight:600;border-top:1px solid var(--bd);border-bo
       <option value="100">1:100</option>
       <option value="200">1:200</option>
     </select>
-    <button onclick="exportGLB()" title="3D room shell for ArtiCAD — walls, openings, floor and ceiling">GLB</button>
+    <button onclick="exportGLB()" title="3D room shell for ArtiCAD — walls, openings, floor and ceiling. Binary, one file.">GLB</button>
+    <button onclick="exportGLTF()" title="The same room shell as a .gltf — plain text, buffer embedded, still one file">GLTF</button>
     <label style="font-size:11px;color:var(--fg);" title="Include skirting and coving in the GLB"><input type="checkbox" id="glb-trim" style="width:auto;"> trim</label>
     <div class="sep"></div>
     <button onclick="saveRoom()" title="Ctrl+S">Save</button>
@@ -7760,7 +7761,11 @@ function glbFaces(part){
   return faces;
 }
 
-function buildGlb(parts, meta){
+// Builds the glTF document and its binary blob. Both file formats come from
+// here — .glb packs the two together in one binary container, .gltf keeps the
+// JSON as text and carries the blob base64-encoded inside it. Same geometry,
+// same contexts, different wrapper.
+function buildGltfDoc(parts, meta){
   const json = {
     asset: {generator:'Room Designer ' + (typeof BUILD === 'string' ? BUILD : ''),
             version:'2.0', extras:{exportVersion:1}},
@@ -7831,12 +7836,34 @@ function buildGlb(parts, meta){
     json.scenes[0].nodes.push(json.nodes.length - 1);
   }
 
-  // Assemble the binary chunk, then the JSON chunk, then the header.
   const binLen = at;
   const bin = new Uint8Array(binLen + ((4 - binLen % 4) % 4));
   let p = 0;
   for(const c of chunks){ bin.set(c, p); p += c.byteLength; }
   json.buffers.push({byteLength: bin.byteLength});
+  return {json, bin};
+}
+
+// Base64 in chunks: fromCharCode on a whole room's worth of bytes at once
+// blows the argument limit.
+function bytesToBase64(bytes){
+  let s = '';
+  for(let i = 0; i < bytes.length; i += 0x8000)
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+// A .gltf: one self-contained text file, the buffer embedded as a data URI.
+// Keeping it to a single file means there is no .bin to lose on the way to
+// another machine, which matters more than the third it adds to the size.
+function buildGltf(parts, meta){
+  const {json, bin} = buildGltfDoc(parts, meta);
+  json.buffers[0].uri = 'data:application/octet-stream;base64,' + bytesToBase64(bin);
+  return JSON.stringify(json, null, 1);
+}
+
+function buildGlb(parts, meta){
+  const {json, bin} = buildGltfDoc(parts, meta);
 
   // Pad the encoded bytes, not the string: the generator stamp carries a
   // multi-byte character, so character count is not byte count.
@@ -7861,22 +7888,29 @@ function buildGlb(parts, meta){
   return out.buffer;
 }
 
-function exportGLB(){
+function exportModel(format){
+  const ext = format === 'gltf' ? 'gltf' : 'glb';
   try{
     const trim = !!($('glb-trim') && $('glb-trim').checked);
     const parts = roomShellParts({trim});
-    const buf = buildGlb(parts, {room:roomName || 'Room', roomW, roomH, roomCeil, units:'m'});
-    downloadBlob(new Blob([buf], {type:'model/gltf-binary'}), `${safeName()}-${roomW}x${roomH}.glb`);
+    const meta = {room:roomName || 'Room', roomW, roomH, roomCeil, units:'m'};
+    const body = ext === 'gltf' ? buildGltf(parts, meta) : buildGlb(parts, meta);
+    const size = ext === 'gltf' ? body.length : body.byteLength;
+    downloadBlob(new Blob([body], {type: ext === 'gltf' ? 'model/gltf+json' : 'model/gltf-binary'}),
+                 `${safeName()}-${roomW}x${roomH}.${ext}`);
     const walls = parts.filter(p => p.context === 'wall').length;
     const glass = parts.filter(p => p.context === 'window_glass').length;
-    status(`GLB saved — ${roomW}×${roomH}×${roomCeil}mm, ${walls} wall pieces`
+    status(`${ext.toUpperCase()} saved — ${roomW}×${roomH}×${roomCeil}mm, ${walls} wall pieces`
       + (glass ? `, ${glass} window${glass > 1 ? 's' : ''}` : '')
-      + `, ${(buf.byteLength/1024).toFixed(0)}KB. Metres, Y up, for ArtiCAD.`);
+      + `, ${(size/1024).toFixed(0)}KB. Metres, Y up, for ArtiCAD.`);
   }catch(err){
-    status('GLB export failed: ' + err.message);
+    status(ext.toUpperCase() + ' export failed: ' + err.message);
     console.error(err);
   }
 }
+// Declared with `function` so the inline onclick handlers can reach them.
+function exportGLB(){ exportModel('glb'); }
+function exportGLTF(){ exportModel('gltf'); }
 // ═══════════════════════════════════════════════════════════════════════════
 //  Save, load and autosave
 //
